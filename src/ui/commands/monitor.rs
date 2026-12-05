@@ -81,7 +81,10 @@ pub(in crate::ui) fn run_monitor(
         }
         if let Some(f) = file.as_mut() {
             use std::io::Write;
-            let _ = writeln!(f, "{line}");
+            // A full disk or a lost share must not drop alerts without a word.
+            if let Err(e) = writeln!(f, "{line}") {
+                eprintln!("--alerts: {e}");
+            }
         }
         if let Some(script) = &on_alert {
             run_on_alert(script, a, cfg.quiet);
@@ -99,6 +102,7 @@ pub(in crate::ui) fn check(ctx: &Ctx) -> Result<(), String> {
     number(opts, "cycles", 0u32)?;
     number(opts, "listen-seconds", 30u64)?;
     number(opts, "keep", 0usize)?;
+    number(opts, "full-every", 10u32)?;
     on_alert_script(opts, &ctx.db)?;
     crate::scan::parse_targets(&ctx.pos.join(" "), s.skip_edges, crate::scan::MAX_STREAM)?;
     crate::scan::parse_ports(&s.ports)?;

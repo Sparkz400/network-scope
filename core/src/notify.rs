@@ -283,8 +283,14 @@ pub(crate) fn tls_error(e: &io::Error, host: &str) -> String {
     }
 }
 
-/// Sends `request` over `stream`; Ok when the server answered 2xx.
-fn round_trip(stream: &mut (impl Read + Write), request: &str) -> Result<(), String> {
+/// Sends `request` over `stream`; Ok when the server answered 2xx, with what it sent: the status
+/// line, and with `body_cap` > 0 the rest of the answer up to that many bytes (until the server
+/// closes, `Connection: close`, or a read times out).
+fn round_trip(
+    stream: &mut (impl Read + Write),
+    request: &str,
+    body_cap: usize,
+) -> Result<Vec<u8>, String> {
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -311,11 +317,16 @@ fn round_trip(stream: &mut (impl Read + Write), request: &str) -> Result<(), Str
                 line.chars().take(60).collect::<String>()
             )
         })?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!("HTTP {status}"))
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
     }
+    while head.len() < body_cap {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    Ok(head)
 }
 
 /// A connected stream, plain or TLS, for the small HTTP clients of this crate (the webhook POST
@@ -371,7 +382,7 @@ fn post(
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
 ) -> Result<(), String> {
-    post_with(w, body, "application/json", &[], timeout, tls)
+    post_with(w, body, "application/json", &[], timeout, tls, 0).map(drop)
 }
 
 /// One POST with a content type and extra request headers; Ok when the server answered 2xx.
@@ -382,7 +393,8 @@ fn post_with(
     headers: &[(String, String)],
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
-) -> Result<(), String> {
+    body_cap: usize,
+) -> Result<Vec<u8>, String> {
     let extra: String = headers
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
@@ -404,7 +416,7 @@ fn post_with(
         w.path,
         body.len()
     );
-    let result = round_trip(&mut stream, &request);
+    let result = round_trip(&mut stream, &request, body_cap);
     stream.finish();
     result
 }
@@ -439,7 +451,7 @@ pub fn push(
     content_type: &str,
     body: &str,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let scheme = header_value("Authorization scheme", auth.0)?;
     let token = header_value("Token", auth.1)?;
     push_with_header(
@@ -453,14 +465,15 @@ pub fn push(
 
 /// [`push`] with the credential in a header of the caller's choice (`X-Api-Key: ...` for
 /// Dependency-Track). The same rules: no query string or fragment, a token only over https://
-/// (plain http:// to localhost only).
+/// (plain http:// to localhost only). Returns the start of the answer (up to 64 KiB), for servers
+/// that report failures in a 2xx body.
 pub fn push_with_header(
     url: &str,
     header: (&str, &str),
     content_type: &str,
     body: &str,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     if url.contains(['?', '#']) {
         return Err(
             "The push URL must not contain a query string or fragment: credentials never go in a URL"
@@ -487,7 +500,15 @@ pub fn push_with_header(
     } else {
         None
     };
-    post_with(&w, body, content_type, &headers, timeout, config.as_ref())
+    post_with(
+        &w,
+        body,
+        content_type,
+        &headers,
+        timeout,
+        config.as_ref(),
+        64 * 1024,
+    )
 }
 
 /// syslog severity: critical 2, error 3, warning 4, notice 5, informational 6.
@@ -567,29 +588,38 @@ fn syslog_line(s: &Syslog, a: &Alert, hostname: &str, pid: u32) -> String {
     line
 }
 
+/// The lines over one connected UDP socket. Connected, a refusal (ICMP port unreachable) of an
+/// earlier datagram fails a later send, so a dead address is not counted as delivered.
+fn send_udp(target: SocketAddr, lines: &[String], timeout: Duration) -> io::Result<()> {
+    let local: SocketAddr = if target.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    };
+    let socket = UdpSocket::bind(local)?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.connect(target)?;
+    for line in lines {
+        socket.send(line.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn send_syslog(s: &Syslog, alerts: &[Alert], timeout: Duration) -> Result<usize, String> {
     let (hostname, pid) = (local_hostname(), std::process::id());
     let lines = alerts.iter().map(|a| syslog_line(s, a, &hostname, pid));
     match s.transport {
         Transport::Udp => {
-            let target = resolve(&s.host, s.port)?[0];
-            let local: SocketAddr = if target.is_ipv4() {
-                ([0, 0, 0, 0], 0).into()
-            } else {
-                ([0u16; 8], 0).into()
-            };
-            let socket = UdpSocket::bind(local).map_err(|e| e.to_string())?;
-            socket
-                .set_write_timeout(Some(timeout))
-                .map_err(|e| e.to_string())?;
-            let mut sent = 0;
-            for line in lines {
-                socket
-                    .send_to(line.as_bytes(), target)
-                    .map_err(|e| e.to_string())?;
-                sent += 1;
+            // Every resolved address in turn, like TCP (`::1` with no IPv6 route, then 127.0.0.1).
+            let lines: Vec<String> = lines.collect();
+            let mut last = String::new();
+            for target in resolve(&s.host, s.port)? {
+                match send_udp(target, &lines, timeout) {
+                    Ok(()) => return Ok(lines.len()),
+                    Err(e) => last = format!("{target}: {e}"),
+                }
             }
-            Ok(sent)
+            Err(last)
         }
         Transport::Tcp => {
             let mut stream = connect(&s.host, s.port, timeout)?;

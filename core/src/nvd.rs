@@ -141,16 +141,17 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
             (Some(Token::Alpha(x)), Some(Token::Alpha(y))) => x.cmp(y),
             (Some(Token::Num(_)), Some(Token::Alpha(_))) => Greater,
             (Some(Token::Alpha(_)), Some(Token::Num(_))) => Less,
-            // The longer version is newer, unless what it adds is a pre-release marker.
+            // The longer version is newer, unless what it adds is a pre-release marker. A lone
+            // trailing `a`/`b` is a letter release (`1.1.1a`), not alpha/beta (`1.0a1`).
             (Some(Token::Alpha(x)), None) => {
-                if pre_release(x) {
+                if pre_release(x) && (x.len() > 1 || i + 1 < ta.len()) {
                     Less
                 } else {
                     Greater
                 }
             }
             (None, Some(Token::Alpha(y))) => {
-                if pre_release(y) {
+                if pre_release(y) && (y.len() > 1 || i + 1 < tb.len()) {
                     Greater
                 } else {
                     Less
@@ -513,6 +514,8 @@ pub struct Parsed {
     pub records: usize,
     /// Records without a valid CVE id, rejected CVEs and records that name no usable product.
     pub skipped: usize,
+    /// Valid ids skipped (rejected, or no usable product): an older cached copy is stale.
+    pub dropped: Vec<String>,
 }
 
 struct FileVisitor<'a>(&'a mut Parsed, &'a mut Result<(), String>);
@@ -573,13 +576,14 @@ impl<'de> serde::de::Visitor<'de> for SeqVisitor<'_> {
                 .status
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("rejected"));
-            let (Some(id), false) = (normalize_cve(&cve.id), rejected) else {
+            let Some(id) = normalize_cve(&cve.id) else {
                 self.0.skipped += 1;
                 continue;
             };
             let matches = matches_of(&cve.configurations);
-            if matches.is_empty() {
+            if rejected || matches.is_empty() {
                 self.0.skipped += 1;
+                self.0.dropped.push(id);
                 continue;
             }
             self.0.cves.insert(
@@ -598,14 +602,16 @@ impl<'de> serde::de::Visitor<'de> for SeqVisitor<'_> {
 /// Parses an NVD 2.0 feed from a reader, streaming: only the compact records are kept. A gzip
 /// file is refused with a message to unpack it first.
 pub fn parse_reader<R: Read>(mut reader: R) -> Result<Parsed, String> {
-    let mut head = [0u8; 2];
+    let mut head = [0u8; 3];
     let n = reader.read(&mut head).map_err(|e| e.to_string())?;
-    if n == 2 && head == [0x1f, 0x8b] {
+    if n >= 2 && head[..2] == [0x1f, 0x8b] {
         return Err(
             "NVD file is gzip-compressed; unpack it first (gunzip nvdcve-2.0-2024.json.gz)".into(),
         );
     }
-    let reader = std::io::Cursor::new(head[..n].to_vec()).chain(reader);
+    // A UTF-8 BOM (PowerShell 5.1 `Out-File -Encoding utf8`) is not JSON.
+    let start = if head[..n] == *b"\xEF\xBB\xBF" { 3 } else { 0 };
+    let reader = std::io::Cursor::new(head[start..n].to_vec()).chain(reader);
     let mut parsed = Parsed::default();
     let mut limit = Ok(());
     let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
@@ -622,7 +628,6 @@ pub fn parse_reader<R: Read>(mut reader: R) -> Result<Parsed, String> {
 
 /// [`parse_reader`] over bytes (used by the fuzz target and the tests).
 pub fn parse_nvd(bytes: &[u8]) -> Result<Parsed, String> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     parse_reader(bytes)
 }
 
@@ -647,6 +652,9 @@ impl Nvd {
 
     /// Adds (or replaces, by CVE id) the parsed CVEs; the caller saves.
     pub fn merge(&mut self, parsed: Parsed, source: &str) -> Result<(), String> {
+        for id in &parsed.dropped {
+            self.cves.remove(id);
+        }
         for (id, cve) in parsed.cves {
             self.cves.insert(id, cve);
         }
@@ -917,6 +925,11 @@ mod tests {
             ("2.4.49", "2.4.49", Equal),
             ("10.0", "9.9.9", Greater),
             ("1.0", "1.0-beta", Greater),
+            ("1.1.1a", "1.1.1", Greater),
+            ("1.0.1b", "1.0.1", Greater),
+            ("1.0.1b", "1.0.1c", Less),
+            ("1.0a1", "1.0", Less),
+            ("1.0b2", "1.0", Less),
         ] {
             assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
             assert_eq!(compare_versions(b, a), want.reverse(), "{b} vs {a}");
@@ -1015,6 +1028,11 @@ mod tests {
         let ssl = |v: &str| ids(&n, &format!("cpe:2.3:a:openssl:openssl:{v}:*:*:*:*:*:*:*"));
         assert_eq!(ssl("1.0.1e"), ["CVE-2014-0160"]);
         assert_eq!(ssl("1.0.1f"), ["CVE-2014-0160"]);
+        assert_eq!(
+            ssl("1.0.1a"),
+            ["CVE-2014-0160"],
+            "a trailing `a` is not alpha"
+        );
         assert!(ssl("1.0.1g").is_empty(), "1.0.1g is newer than 1.0.1f");
         assert!(ssl("1.0.2").is_empty());
         // An exact version list entry.
@@ -1089,6 +1107,17 @@ mod tests {
         assert_eq!((p.records, p.cves.len()), (0, 0));
         let p = parse_nvd(br#"{"vulnerabilities":[{}, {"cve":{"id":"nope"}}, {"cve":{"id":"CVE-2099-1000","configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:v:p:1.0:*:*:*:*:*:*:*"}]}]}]}}]}"#).unwrap();
         assert_eq!((p.records, p.skipped, p.cves.len()), (3, 2, 1));
+        // A CVE rejected in a newer file leaves the cache.
+        let mut n = nvd();
+        assert!(n.cves.contains_key("CVE-2014-0160"));
+        let p = parse_nvd(
+            br#"{"vulnerabilities":[{"cve":{"id":"CVE-2014-0160","vulnStatus":"Rejected"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.dropped, ["CVE-2014-0160"]);
+        n.merge(p, "rejected.json").unwrap();
+        assert!(!n.cves.contains_key("CVE-2014-0160"));
+        assert!(ids(&n, "cpe:2.3:a:openssl:openssl:1.0.1f:*:*:*:*:*:*:*").is_empty());
         // Huge numbers and long strings stay bounded.
         let long = "9".repeat(5000);
         let json = format!(
