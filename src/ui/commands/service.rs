@@ -651,6 +651,17 @@ mod tests {
                     "service",
                     "install",
                     "10.0.0.0/24",
+                    "--full-every",
+                    "x",
+                    "--dry-run",
+                ],
+                "Invalid --full-every",
+            ),
+            (
+                vec![
+                    "service",
+                    "install",
+                    "10.0.0.0/24",
                     "--min-severity",
                     "bogus",
                     "--dry-run",

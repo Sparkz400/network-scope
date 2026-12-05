@@ -234,10 +234,19 @@ pub fn render(
                 } else {
                     d.mac.clone()
                 };
-                let tag: String = tag_source
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .collect();
+                // A MAC keeps only its hex digits (fixed length, no clash); an address keeps its
+                // separators as `-`, or 10.0.1.11 and 10.0.11.1 would share a tag.
+                let tag: String = if d.mac.is_empty() {
+                    tag_source
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect()
+                } else {
+                    tag_source
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .collect()
+                };
                 let model = if d.device_type.is_empty() {
                     "Network device"
                 } else {
@@ -420,13 +429,33 @@ pub fn push(
     } else {
         url.to_string()
     };
-    notify::push(
+    let reply = notify::push(
         &full,
         (target.scheme(token), token),
         target.content_type(),
         body,
         timeout,
-    )
+    )?;
+    // Elastic's bulk API answers 200 even when every document failed (`"errors":true`, e.g. a
+    // data stream that accepts only `create`).
+    if target == Target::Elastic && bulk_failed(&reply) {
+        return Err(
+            "Elastic accepted the request but reported errors for its documents (is the index a data stream?)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether an Elastic bulk answer has `"errors": true` (its top-level flag; items say `error`).
+fn bulk_failed(reply: &[u8]) -> bool {
+    let compact: Vec<u8> = reply
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let flag = br#""errors":true"#;
+    compact.windows(flag.len()).any(|w| w == flag)
 }
 
 #[cfg(test)]
@@ -551,6 +580,8 @@ mod tests {
         let snipe = render_ok(Target::SnipeIt);
         assert!(snipe.starts_with("Name,Asset Tag,Category,Manufacturer,Model,"));
         assert!(snipe.contains("\"NS-00000C000001\""), "{snipe}");
+        // Without a MAC the address keeps its dots as dashes: 10.0.1.11 and 10.0.11.1 differ.
+        assert!(snipe.contains("\"NS-10-0-0-6\""), "{snipe}");
         let sn = render_ok(Target::ServiceNow);
         assert!(sn.starts_with("name,sys_class_name,ip_address,mac_address,"));
         assert!(sn.contains("\"Network Scope\""));
@@ -611,6 +642,13 @@ mod tests {
 
     /// A one-request HTTP server: the raw request it received, and the status it answers with.
     fn mock_server(status: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        mock_reply(status, "")
+    }
+    /// [`mock_server`] that also answers with `body`.
+    fn mock_reply(
+        status: &'static str,
+        body: &'static str,
+    ) -> (u16, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -638,7 +676,8 @@ mod tests {
             }
             let _ = write!(
                 s,
-                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             );
             String::from_utf8_lossy(&raw).into_owned()
         });
@@ -754,6 +793,25 @@ mod tests {
                 .unwrap()
                 .starts_with("POST /custom/hec HTTP/1.1")
         );
+    }
+
+    #[test]
+    fn an_elastic_push_fails_when_the_bulk_answer_reports_errors() {
+        let url = |port: u16| format!("http://127.0.0.1:{port}/");
+        let (port, server) = mock_reply(
+            "200 OK",
+            r#"{"took":3, "errors": true,"items":[{"index":{"status":400,"error":{}}}]}"#,
+        );
+        let e = push(Target::Elastic, &url(port), "k", "{}", timeout()).unwrap_err();
+        assert!(e.contains("reported errors"), "{e}");
+        server.join().unwrap();
+        let (port, server) = mock_reply("200 OK", r#"{"took":3,"errors":false,"items":[]}"#);
+        push(Target::Elastic, &url(port), "k", "{}", timeout()).unwrap();
+        server.join().unwrap();
+        // Other targets do not read Elastic's flag.
+        let (port, server) = mock_reply("200 OK", r#"{"errors":true}"#);
+        push(Target::Splunk, &url(port), "k", "{}", timeout()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -486,22 +486,33 @@ pub fn prune(path: &Path, rule: &Prune) -> Result<Pruned, String> {
             .map_err(|e| e.to_string())?;
         (ids, usize::try_from(all).unwrap_or(0))
     };
-    let done = Pruned {
-        deleted: ids.len(),
-        kept: total.saturating_sub(ids.len()),
-    };
     if rule.dry_run {
-        return Ok(done);
+        return Ok(Pruned {
+            deleted: ids.len(),
+            kept: total.saturating_sub(ids.len()),
+        });
     }
-    delete_scans(&mut c, &ids)?;
-    Ok(done)
+    let deleted = delete_scans(&mut c, &ids, true)?;
+    Ok(Pruned {
+        deleted,
+        kept: total.saturating_sub(deleted),
+    })
 }
 /// Deletes one saved scan with everything stored for it, as [`prune`] does. Any scan the user
 /// picks, also the newest one.
 pub fn delete(path: &Path, id: i64) -> Result<(), String> {
-    delete_scans(&mut open(path)?, &[id])
+    delete_scans(&mut open(path)?, &[id], false).map(drop)
 }
-fn delete_scans(c: &mut Connection, ids: &[i64]) -> Result<(), String> {
+/// Deletes `ids`; with `keep_newest`, never the newest complete scan of a scope, checked again
+/// in each batch: a batch-written scan listed as incomplete may have finished since. Returns the
+/// number of scans deleted.
+fn delete_scans(c: &mut Connection, ids: &[i64], keep_newest: bool) -> Result<usize, String> {
+    let guard = if keep_newest {
+        " AND {column} NOT IN (SELECT MAX(id) FROM scans WHERE complete=1 GROUP BY targets)"
+    } else {
+        ""
+    };
+    let mut deleted = 0;
     for batch in ids.chunks(PRUNE_BATCH) {
         // Ids from the database, so the list is safe to put into the statement.
         let list = batch
@@ -520,16 +531,22 @@ fn delete_scans(c: &mut Connection, ids: &[i64]) -> Result<(), String> {
                 ("alerts", "scan_id"),
                 ("scans", "id"),
             ]);
+        // `scans` goes last, so the guard sees the same newest scans for every table.
         for (table, column) in per_scan {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE {column} IN ({list})"),
-                [],
-            )
-            .map_err(|e| e.to_string())?;
+            let guard = guard.replace("{column}", column);
+            let n = tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE {column} IN ({list}){guard}"),
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            if table == "scans" {
+                deleted += n;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(deleted)
 }
 pub fn load(path: &Path, id: i64) -> Result<Snapshot, String> {
     load_on(&open_read(path)?, id)
@@ -541,10 +558,23 @@ pub fn is_missing_scan(error: &str) -> bool {
 }
 /// [`load`] on an open connection, for callers that read many scans.
 pub(crate) fn load_on(c: &Connection, id: i64) -> Result<Snapshot, String> {
-    let data: String = c
-        .query_row("SELECT snapshot FROM scans WHERE id=?1", [id], |r| r.get(0))
+    one_read(c, || {
+        let data: String = c
+            .query_row("SELECT snapshot FROM scans WHERE id=?1", [id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        snapshot_of(c, id, &data)
+    })
+}
+/// Runs `read` in one read snapshot (a savepoint: works inside a caller's transaction too), so a
+/// scan row and its batch-written hosts come from the same moment: a delete by another program
+/// in between would otherwise give the scan with 0 hosts.
+fn one_read<T>(c: &Connection, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    c.execute_batch("SAVEPOINT one_read")
         .map_err(|e| e.to_string())?;
-    snapshot_of(c, id, &data)
+    let result = read();
+    c.execute_batch("RELEASE one_read")
+        .map_err(|e| e.to_string())?;
+    result
 }
 /// The newest completed scan of every scope: (targets, id, timestamp), newest first.
 pub fn latest_complete_per_scope(path: &Path) -> Result<Vec<(String, i64, i64)>, String> {
@@ -591,20 +621,22 @@ pub fn latest_complete(
     before: i64,
 ) -> Result<Option<(i64, i64, Snapshot)>, String> {
     let c = open(path)?;
-    let row = c
-        .query_row(
-            "SELECT id,timestamp,snapshot FROM scans WHERE complete=1 AND targets=?1 AND id<?2 ORDER BY id DESC LIMIT 1",
-            params![targets, before],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })
-        .map_err(|e| e.to_string())?;
-    row.map(|(id, ts, data)| Ok((id, ts, snapshot_of(&c, id, &data)?)))
-        .transpose()
+    one_read(&c, || {
+        let row = c
+            .query_row(
+                "SELECT id,timestamp,snapshot FROM scans WHERE complete=1 AND targets=?1 AND id<?2 ORDER BY id DESC LIMIT 1",
+                params![targets, before],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(|e| e.to_string())?;
+        row.map(|(id, ts, data)| Ok((id, ts, snapshot_of(&c, id, &data)?)))
+            .transpose()
+    })
 }
 /// Id of the newest completed scan, if there is one.
 pub fn latest_complete_id(path: &Path) -> Result<Option<i64>, String> {
@@ -1533,25 +1565,24 @@ pub fn device_history(path: &Path, query: &str) -> Result<crate::devices::Device
     .map_err(|e| e.to_string())?;
     let c = open_read(path)?;
     let mut s = c
-        .prepare("SELECT id,timestamp,snapshot FROM scans ORDER BY id ASC")
+        .prepare(
+            "SELECT id,timestamp,snapshot,EXISTS(SELECT 1 FROM scan_hosts WHERE scan_id=scans.id) \
+             FROM scans ORDER BY id ASC",
+        )
         .map_err(|e| e.to_string())?;
     let mut rows = s.query([]).map_err(|e| e.to_string())?;
     let mut history = crate::devices::HistoryBuilder::new(key, query);
     while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        let (id, ts): (i64, i64) = (
+        let (id, ts, streamed): (i64, i64, bool) = (
             r.get(0).map_err(|e| e.to_string())?,
             r.get(1).map_err(|e| e.to_string())?,
+            r.get(3).map_err(|e| e.to_string())?,
         );
         let Ok(data) = r.get_ref(2).and_then(|v| Ok(v.as_str()?)) else {
             history.unreadable();
             continue;
         };
         // The hosts of a batch-written scan are not in the text, so those are never skipped.
-        let streamed = !matches!(
-            c.prepare_cached("SELECT 1 FROM scan_hosts WHERE scan_id=?1 LIMIT 1")
-                .and_then(|mut s| s.query_row([id], |_| Ok(()))),
-            Err(rusqlite::Error::QueryReturnedNoRows)
-        );
         if !streamed && !spelled.is_match(data.as_bytes()) {
             history.skip();
             continue;
@@ -2451,6 +2482,16 @@ mod tests {
         );
         assert_eq!(ids(), [5, 4]);
         assert_eq!(prune(&path, &by_age).unwrap().deleted, 0);
+        // A scan listed while incomplete that finished before the delete ran is now the newest
+        // complete one of its scope: the delete leaves it.
+        save_at(&path, &partial, 600).unwrap(); // #7
+        let mut c = open(&path).unwrap();
+        c.execute("UPDATE scans SET complete=1 WHERE id=7", [])
+            .unwrap();
+        assert_eq!(delete_scans(&mut c, &[7], true).unwrap(), 0);
+        assert_eq!(ids(), [7, 5, 4]);
+        assert_eq!(delete_scans(&mut c, &[7], false).unwrap(), 1);
+        drop(c);
         // One scan by its id, also the newest of its scope.
         delete(&path, 5).unwrap();
         assert_eq!(ids(), [4]);

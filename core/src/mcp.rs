@@ -752,8 +752,13 @@ impl Server {
 fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
+/// The schema check accepts `7.0` and numbers past `i64::MAX` as integers: take them (saturated)
+/// rather than treat them as absent, which would fall back to the newest scan or a default.
 fn int_arg(args: &Value, key: &str) -> Option<i64> {
-    args.get(key).and_then(Value::as_i64)
+    let v = args.get(key)?;
+    v.as_i64()
+        .or_else(|| v.as_u64().map(|_| i64::MAX))
+        .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
 }
 fn limit_arg(args: &Value, default: usize, max: usize) -> usize {
     int_arg(args, "limit")

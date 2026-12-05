@@ -847,6 +847,22 @@ fn the_read_tools_answer_from_the_inventory() {
     assert!(
         failed(&mut server, "list_devices", json!({"scan_id": 99})).contains("No scan with ID 99")
     );
+    // A whole-number float is that id, and a number past i64 is no scan: never the newest one.
+    let old_again = ok(
+        &mut server,
+        "list_devices",
+        json!({"scan_id": 1.0}),
+        "mcp-devices",
+    );
+    assert_eq!(old_again["devices"], old["devices"]);
+    assert!(
+        failed(
+            &mut server,
+            "list_devices",
+            json!({"scan_id": 9_223_372_036_854_775_808u64})
+        )
+        .contains("No scan with ID")
+    );
 
     let findings = ok(
         &mut server,
