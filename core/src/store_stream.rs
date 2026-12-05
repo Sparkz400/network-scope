@@ -97,6 +97,21 @@ impl ScanWriter {
             .c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        // Deleted while it runs (the desktop app, `history prune`): stop, and leave no host rows
+        // under an id nothing refers to (no one would ever delete them).
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM scans WHERE id=?1)",
+                [self.id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Err(format!(
+                "scan #{} was deleted while it was being written; it was not saved",
+                self.id
+            ));
+        }
         {
             let mut insert = tx
                 .prepare_cached("INSERT INTO scan_hosts(scan_id,seq,host) VALUES(?1,?2,?3)")
@@ -248,7 +263,13 @@ mod tests {
         // Another program deletes the in-flight (incomplete) scan. finish must report it, not
         // claim a saved scan that is gone (and leave orphan host rows behind).
         store::delete(&path, w.id()).unwrap();
+        w.push(&host(2)).unwrap();
         assert!(w.finish(true, vec![]).is_err());
+        let orphans: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM scan_hosts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphans, 0, "no host rows under the deleted id");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

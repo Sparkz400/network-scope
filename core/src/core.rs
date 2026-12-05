@@ -903,6 +903,10 @@ fn note_first(h: &mut Host, text: String) {
 /// A spawned probe task did not finish (it panicked): its port's result is lost, so the host is
 /// no longer a complete picture. Record it rather than drop the result silently.
 fn note_probe_panic(h: &mut Host, e: &tokio::task::JoinError) {
+    // Cancelled on purpose (an unused address, `abort_all`): nothing was lost.
+    if e.is_cancelled() {
+        return;
+    }
     h.ports_checked = false;
     note(
         h,
@@ -1296,6 +1300,8 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
         }
     }
     flush_backoff_notes(&gov, &mut h);
+    // Another device on the base scan's address carries nothing over: services, UDP, traceroute.
+    let before = before.filter(|b| same_device(b, &h));
     if s.services && !h.open.is_empty() && !gov.paused() {
         before_identification(&h.open);
         let limit = Duration::from_millis(u64::from(s.port_timeout.clamp(500, 5000)));
@@ -1412,8 +1418,6 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
             }
         }
     }
-    // Another device on the base scan's address carries nothing over.
-    let before = before.filter(|b| same_device(b, &h));
     let udp_before = before.filter(|b| b.responding && s.udp);
     if let Some(b) = udp_before
         && h.responding

@@ -1159,6 +1159,8 @@ impl Scanner {
         self.start_checked(true);
     }
     fn start_checked(&mut self, unattended: bool) {
+        // Consent counts for this call only, whichever way it ends (early returns included).
+        let stored = std::mem::take(&mut self.scope_consent);
         if self.listening.is_some() || self.ot.capturing() {
             self.error = tr!("Stop passive capture before starting an active scan.").into();
             return;
@@ -1178,11 +1180,10 @@ impl Scanner {
             }
             return;
         }
-        // Consent counts for this call only, whichever way it ends.
         let consent = if unattended {
             crate::scope::Consent::default()
         } else {
-            std::mem::take(&mut self.scope_consent)
+            stored
         };
         let parsed =
             scan::parse_hosts(&self.targets, self.saved.settings.skip_edges).and_then(|hosts| {

@@ -97,9 +97,12 @@ pub fn decode(frame: &[u8]) -> Option<Observation> {
                 match head >> 9 {
                     0 => break,
                     1 | 2 if !v.is_empty() => {
+                        let chassis = head >> 9 == 1;
+                        // The MAC subtype is 4 in a Chassis ID, 3 in a Port ID (IEEE 802.1AB).
+                        let mac_subtype = if chassis { 4 } else { 3 };
                         o.fields.insert(
-                            if head >> 9 == 1 { "chassis" } else { "port" }.into(),
-                            if v[0] == 4 && v.len() == 7 {
+                            if chassis { "chassis" } else { "port" }.into(),
+                            if v[0] == mac_subtype && v.len() == 7 {
                                 mac(&v[1..])
                             } else {
                                 text(&v[1..])
@@ -1518,6 +1521,15 @@ pub(crate) mod tests {
         }
         f.extend([0, 0]);
         f
+    }
+    #[test]
+    fn lldp_port_id_mac_uses_subtype_3() {
+        let mut f = lldp_frame(&[]);
+        // Swap the helper's port TLV (6 bytes after the 23-byte head) for a MAC-address Port ID.
+        f.splice(23..29, [4, 7, 3, 0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc]);
+        let o = decode(&f).unwrap();
+        assert_eq!(o.fields["port"], mac(&[0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc]));
+        assert_eq!(o.fields["chassis"], mac(&[0x00, 0x04, 0x13, 1, 2, 3]));
     }
     fn med(subtype: u8, value: &[u8]) -> (u8, Vec<u8>) {
         (127, [&[0x00, 0x12, 0xbb, subtype][..], value].concat())

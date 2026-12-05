@@ -99,6 +99,7 @@ pub fn push_dependency_track(
         ("bom", bom),
     ]);
     crate::notify::push_with_header(&full, ("X-Api-Key", api_key), &content_type, &body, timeout)
+        .map(drop)
 }
 
 /// A `multipart/form-data` body of text fields, with a boundary none of the values contains.
