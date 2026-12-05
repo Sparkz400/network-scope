@@ -23,7 +23,7 @@ COPY . .
 RUN cargo build --release --locked --bin network-scope-cli \
     && cp target/release/network-scope-cli /network-scope-cli
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # Runtime needs: the binary links only glibc, libm and libgcc_s (all in the base image). The
 # X11/Wayland/GL/xkbcommon libraries of the GUI are dlopen()ed when a window opens, which the
