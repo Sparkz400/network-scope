@@ -145,13 +145,14 @@ async fn read_within<S: AsyncRead + Unpin>(
     let mut wait = first;
     while data.len() < max {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match timeout(wait.min(left), s.read(&mut chunk)).await {
+        // Never read past `max`: bytes read and then cut off would be lost to the next read.
+        let room = (max - data.len()).min(chunk.len());
+        match timeout(wait.min(left), s.read(&mut chunk[..room])).await {
             Ok(Ok(n)) if n > 0 => data.extend_from_slice(&chunk[..n]),
             _ => break,
         }
         wait = Duration::from_millis(120);
     }
-    data.truncate(max);
     data
 }
 
@@ -438,7 +439,12 @@ async fn detect_with(
     for probe in candidates {
         let mut stream = match reusable.take() {
             Some(s) => s,
-            None => connect(ip, port, limit, gate).await?,
+            // A refused reconnect (one connection at a time, or slow to free it) keeps the
+            // banner already read: the port answered, it is not "stopped answering".
+            None => match connect(ip, port, limit, gate).await {
+                Some(s) => s,
+                None => return Some(out),
+            },
         };
         gate.note(PacketKind::ServiceProbe, probe.name.clone());
         let peer = std::net::SocketAddr::new(ip, port);
@@ -659,6 +665,19 @@ mod tests {
             .await
             .expect("the read ends at its deadline");
         assert!(!data.is_empty() && data.len() < 100, "{} bytes", data.len());
+    }
+
+    #[tokio::test]
+    async fn capped_read_leaves_the_rest_for_the_next_read() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let sent: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+        server.write_all(&sent).await.unwrap();
+        drop(server);
+        let short = Duration::from_millis(200);
+        let head = read_within(&mut client, short, 5000, short).await;
+        let rest = read_within(&mut client, short, 5000, short).await;
+        assert_eq!(head.len(), 5000);
+        assert_eq!([head, rest].concat(), sent, "no byte is lost at the cap");
     }
 
     #[tokio::test]

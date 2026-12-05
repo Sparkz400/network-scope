@@ -228,7 +228,9 @@ pub fn parse_ntp(m: &[u8]) -> Option<String> {
 }
 pub fn ssdp_request(ip: IpAddr) -> Vec<u8> {
     format!(
-        "M-SEARCH * HTTP/1.1\r\nHOST: {ip}:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"
+        // `SocketAddr` brackets an IPv6 literal: `[fe80::1]:1900`.
+        "M-SEARCH * HTTP/1.1\r\nHOST: {}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n",
+        std::net::SocketAddr::new(ip, 1900)
     )
     .into_bytes()
 }
@@ -864,6 +866,11 @@ mod tests {
             String::from_utf8(ssdp_request("10.0.0.1".parse().unwrap()))
                 .unwrap()
                 .contains("HOST: 10.0.0.1:1900")
+        );
+        assert!(
+            String::from_utf8(ssdp_request("fe80::1".parse().unwrap()))
+                .unwrap()
+                .contains("HOST: [fe80::1]:1900")
         );
     }
 
