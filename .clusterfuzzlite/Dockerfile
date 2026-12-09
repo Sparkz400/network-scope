@@ -1,6 +1,6 @@
 # ClusterFuzzLite build image: the fuzz targets in fuzz/ (cargo-fuzz, libFuzzer).
 # Pinned by digest; Dependabot (docker) proposes updates.
-FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:b68760c2629ebc6ebc1ac3338770e003dc915a596b71e63d446bd0effe9a90f5
+FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:7fc5f87fad79a719bbc25b759cfb0db7a36b0c0425918cd084c8c854c528e07f
 
 # Headers the GUI dependencies may need to build on Linux (same list as ci.yml). The fuzz
 # targets never open a window, and these crates load their libraries with dlopen.
