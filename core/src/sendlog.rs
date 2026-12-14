@@ -69,6 +69,10 @@ pub enum PacketKind {
     /// A Wake-on-LAN magic packet (UDP broadcast); only ever sent on explicit request
     /// (`wol`, or the desktop button), never by a scan.
     WakeOnLan,
+    /// An authenticated bind attempt: an LDAP simple bind (and, later, SMB and WinRM). Recorded
+    /// as its own kind because "someone tried a password" is exactly what a defender needs to see.
+    #[serde(rename = "auth-bind")]
+    AuthBind,
 }
 
 impl PacketKind {
@@ -95,10 +99,11 @@ impl PacketKind {
             Self::SnmpRequest => "snmp-request",
             Self::DnsLookup => "dns-ptr",
             Self::WakeOnLan => "wake-on-lan",
+            Self::AuthBind => "auth-bind",
         }
     }
     /// Every kind, in the order of the enum (used by tests and documentation).
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::IcmpEcho,
         Self::ArpRequest,
         Self::NeighborLookup,
@@ -119,6 +124,7 @@ impl PacketKind {
         Self::SnmpRequest,
         Self::DnsLookup,
         Self::WakeOnLan,
+        Self::AuthBind,
     ];
 }
 
@@ -136,12 +142,28 @@ const MAX_KEYS: usize = 512;
 /// Longest detail kept.
 const MAX_DETAIL: usize = 160;
 
-/// Counter of the packets a scan sent, keyed by `(kind, detail)`.
+/// Counter of the packets a scan sent, keyed by `(kind, detail)`, with the hash-chained ledger
+/// (see [`crate::ledger`]) kept under the same lock.
+#[derive(Debug, Default)]
+struct State {
+    counts: BTreeMap<(PacketKind, String), u64>,
+    packets: u64,
+    chain: crate::ledger::Chain,
+}
+
 #[derive(Debug, Default)]
 pub struct SentLog {
-    counts: Mutex<BTreeMap<(PacketKind, String), u64>>,
+    state: Mutex<State>,
     /// The payloads of the scan, when `scan --record` asked for them (see [`crate::record`]).
     recorder: std::sync::OnceLock<std::sync::Arc<crate::record::Recorder>>,
+}
+
+/// The count table in the shape the ledger hashes (sorted, borrowed).
+fn table_of(counts: &BTreeMap<(PacketKind, String), u64>) -> Vec<(PacketKind, &str, u64)> {
+    counts
+        .iter()
+        .map(|((kind, detail), count)| (*kind, detail.as_str(), *count))
+        .collect()
 }
 
 impl SentLog {
@@ -171,7 +193,7 @@ impl SentLog {
             r.add(peer, udp, outbound, data, note);
         }
     }
-    /// Counts one packet.
+    /// Counts one packet and extends the ledger.
     pub fn record(&self, kind: PacketKind, detail: impl Into<String>) {
         let mut detail: String = detail.into();
         if detail.len() > MAX_DETAIL {
@@ -181,19 +203,67 @@ impl SentLog {
             }
             detail.truncate(end);
         }
-        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State {
+            counts,
+            packets,
+            chain,
+        } = &mut *state;
         let key = (kind, detail);
         if !counts.contains_key(&key) && counts.len() >= MAX_KEYS {
             *counts.entry((kind, "other".into())).or_insert(0) += 1;
         } else {
             *counts.entry(key).or_insert(0) += 1;
         }
+        *packets += 1;
+        let total = *packets;
+        let entries = table_of(counts);
+        chain.maybe_flush(total, &entries);
+    }
+    /// Appends the ledger's final block, so the counts a report shows are the counts the chain
+    /// ends on. Idempotent; safe to call from more than one place at the end of a run.
+    pub fn seal_ledger(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State {
+            counts,
+            packets,
+            chain,
+        } = &mut *state;
+        let total = *packets;
+        let entries = table_of(counts);
+        chain.seal(total, &entries);
+    }
+    /// The ledger chain as it stands (a clone: the caller owns its copy).
+    pub fn ledger(&self) -> crate::ledger::Chain {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chain
+            .clone()
+    }
+    /// Verifies the chain against the current counts. `Ok(blocks)` means every link recomputes;
+    /// `Err` says where it first does not.
+    pub fn verify_ledger(&self) -> Result<usize, crate::ledger::Tamper> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State { counts, chain, .. } = &*state;
+        let entries = table_of(counts);
+        chain.verify(&entries)
+    }
+    /// The chain head: the hash a report can quote.
+    pub fn ledger_root(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chain
+            .root()
+            .to_string()
     }
     /// The counts so far, sorted by kind and detail.
     pub fn snapshot(&self) -> Vec<SentEntry> {
-        self.counts
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .counts
             .iter()
             .map(|((kind, detail), count)| SentEntry {
                 kind: *kind,
@@ -204,9 +274,10 @@ impl SentLog {
     }
     /// All packets counted.
     pub fn total(&self) -> u64 {
-        self.counts
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .counts
             .values()
             .sum()
     }
@@ -346,5 +417,47 @@ mod tests {
         let merged = merge([a.snapshot(), b.snapshot()]);
         assert_eq!(total(&merged), 3);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn the_ledger_seals_the_counts_the_log_shows() {
+        let log = SentLog::new();
+        for _ in 0..10 {
+            log.record(PacketKind::TcpConnect, "port scan");
+        }
+        log.record(PacketKind::IcmpEcho, "echo request");
+        assert_eq!(log.total(), 11);
+        log.seal_ledger();
+        assert_eq!(log.verify_ledger(), Ok(1));
+        assert_eq!(log.ledger_root().len(), 64);
+        // Sealing twice keeps the first chain, so two callers cannot fork it.
+        let root = log.ledger_root();
+        log.seal_ledger();
+        assert_eq!(log.ledger_root(), root);
+        assert!(log.ledger().is_sealed());
+    }
+
+    #[test]
+    fn a_ledger_with_no_packets_still_seals_and_verifies() {
+        let log = SentLog::new();
+        log.seal_ledger();
+        assert_eq!(log.verify_ledger(), Ok(1));
+        assert_eq!(log.total(), 0);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn a_big_scan_flushes_blocks_before_the_seal() {
+        let log = SentLog::new();
+        let n = crate::ledger::FLUSH_EVERY + 1;
+        for _ in 0..n {
+            log.record(PacketKind::TcpConnect, "port scan");
+        }
+        log.seal_ledger();
+        let chain = log.ledger();
+        assert_eq!(chain.blocks().len(), 2, "one flush plus the seal");
+        assert_eq!(chain.blocks()[0].packets, crate::ledger::FLUSH_EVERY);
+        assert_eq!(chain.blocks()[1].packets, n);
+        assert_eq!(log.verify_ledger(), Ok(2));
     }
 }

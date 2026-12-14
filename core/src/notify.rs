@@ -290,10 +290,9 @@ fn round_trip(
     stream: &mut (impl Read + Write),
     request: &str,
     body_cap: usize,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Result<Vec<u8>, String> {
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
+    crate::wire::write_all_sync(stream, request.as_bytes(), permit).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     // Only the status line is needed.
     let mut head = Vec::with_capacity(256);
@@ -381,11 +380,13 @@ fn post(
     body: &str,
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Result<(), String> {
-    post_with(w, body, "application/json", &[], timeout, tls, 0).map(drop)
+    post_with(w, body, "application/json", &[], timeout, tls, 0, permit).map(drop)
 }
 
 /// One POST with a content type and extra request headers; Ok when the server answered 2xx.
+#[allow(clippy::too_many_arguments)]
 fn post_with(
     w: &Webhook,
     body: &str,
@@ -394,6 +395,7 @@ fn post_with(
     timeout: Duration,
     tls: Option<&Arc<ClientConfig>>,
     body_cap: usize,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Result<Vec<u8>, String> {
     let extra: String = headers
         .iter()
@@ -416,7 +418,7 @@ fn post_with(
         w.path,
         body.len()
     );
-    let result = round_trip(&mut stream, &request, body_cap);
+    let result = round_trip(&mut stream, &request, body_cap, permit);
     stream.finish();
     result
 }
@@ -500,6 +502,15 @@ pub fn push_with_header(
     } else {
         None
     };
+    // A test notification is the operator's explicit request, so it carries its own permit.
+    let gate = crate::core::Gate::unlimited();
+    let mut cx = crate::authority::Cx::new(
+        &gate,
+        crate::authority::Lease::explicit(crate::policy::Technique::Notify),
+    );
+    let permit = cx
+        .authorize::<crate::authority::Observe>(crate::policy::Technique::Notify)
+        .map_err(|denial| denial.explain())?;
     post_with(
         &w,
         body,
@@ -508,6 +519,7 @@ pub fn push_with_header(
         timeout,
         config.as_ref(),
         64 * 1024,
+        &permit,
     )
 }
 
@@ -590,7 +602,12 @@ fn syslog_line(s: &Syslog, a: &Alert, hostname: &str, pid: u32) -> String {
 
 /// The lines over one connected UDP socket. Connected, a refusal (ICMP port unreachable) of an
 /// earlier datagram fails a later send, so a dead address is not counted as delivered.
-fn send_udp(target: SocketAddr, lines: &[String], timeout: Duration) -> io::Result<()> {
+fn send_udp(
+    target: SocketAddr,
+    lines: &[String],
+    timeout: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+) -> io::Result<()> {
     let local: SocketAddr = if target.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
@@ -600,12 +617,17 @@ fn send_udp(target: SocketAddr, lines: &[String], timeout: Duration) -> io::Resu
     socket.set_write_timeout(Some(timeout))?;
     socket.connect(target)?;
     for line in lines {
-        socket.send(line.as_bytes())?;
+        crate::wire::udp_send(&socket, line.as_bytes(), permit)?;
     }
     Ok(())
 }
 
-fn send_syslog(s: &Syslog, alerts: &[Alert], timeout: Duration) -> Result<usize, String> {
+fn send_syslog(
+    s: &Syslog,
+    alerts: &[Alert],
+    timeout: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+) -> Result<usize, String> {
     let (hostname, pid) = (local_hostname(), std::process::id());
     let lines = alerts.iter().map(|a| syslog_line(s, a, &hostname, pid));
     match s.transport {
@@ -614,7 +636,7 @@ fn send_syslog(s: &Syslog, alerts: &[Alert], timeout: Duration) -> Result<usize,
             let lines: Vec<String> = lines.collect();
             let mut last = String::new();
             for target in resolve(&s.host, s.port)? {
-                match send_udp(target, &lines, timeout) {
+                match send_udp(target, &lines, timeout, permit) {
                     Ok(()) => return Ok(lines.len()),
                     Err(e) => last = format!("{target}: {e}"),
                 }
@@ -626,9 +648,12 @@ fn send_syslog(s: &Syslog, alerts: &[Alert], timeout: Duration) -> Result<usize,
             let mut sent = 0;
             for line in lines {
                 // RFC 6587 octet counting: "LEN SP MSG"
-                stream
-                    .write_all(format!("{} {line}", line.len()).as_bytes())
-                    .map_err(|e| e.to_string())?;
+                crate::wire::write_all_sync(
+                    &mut stream,
+                    format!("{} {line}", line.len()).as_bytes(),
+                    permit,
+                )
+                .map_err(|e| e.to_string())?;
                 sent += 1;
             }
             stream.flush().map_err(|e| e.to_string())?;
@@ -639,8 +664,13 @@ fn send_syslog(s: &Syslog, alerts: &[Alert], timeout: Duration) -> Result<usize,
 
 /// Sends `alerts` to every sink. Returns one warning per sink that failed; after the first
 /// failure (or `MAX_SINK_TIME`) a sink's remaining alerts of this call are skipped.
-pub fn deliver(sinks: &[Sink], alerts: &[Alert], timeout: Duration) -> Vec<String> {
-    deliver_with(sinks, alerts, timeout, &platform_tls_config)
+pub fn deliver(
+    sinks: &[Sink],
+    alerts: &[Alert],
+    timeout: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+) -> Vec<String> {
+    deliver_with(sinks, alerts, timeout, &platform_tls_config, permit)
 }
 
 /// `deliver` with the TLS configuration for HTTPS webhooks supplied by `tls` (built once per
@@ -651,13 +681,14 @@ fn deliver_with(
     alerts: &[Alert],
     timeout: Duration,
     tls: &dyn Fn() -> Result<Arc<ClientConfig>, String>,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Vec<String> {
     let mut warnings = vec![];
     if alerts.is_empty() {
         return warnings;
     }
     for sink in sinks {
-        if let Err((sent, e)) = send(sink, alerts, timeout, tls) {
+        if let Err((sent, e)) = send(sink, alerts, timeout, tls, permit) {
             warnings.push(format!(
                 "{}: {e}; {} of {} alerts not delivered",
                 sink.label(),
@@ -676,6 +707,7 @@ fn send(
     alerts: &[Alert],
     timeout: Duration,
     tls: &dyn Fn() -> Result<Arc<ClientConfig>, String>,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Result<(), (usize, String)> {
     match sink {
         Sink::Webhook(w) => {
@@ -698,7 +730,7 @@ fn send(
                     break;
                 }
                 let body = crate::schema::line("alert", a).unwrap_or_default();
-                match post(w, &body, timeout, config.as_ref()) {
+                match post(w, &body, timeout, config.as_ref(), permit) {
                     Ok(()) => sent += 1,
                     Err(e) => {
                         error = Some(e);
@@ -711,7 +743,7 @@ fn send(
                 Some(e) => Err((sent, e)),
             }
         }
-        Sink::Syslog(s) => send_syslog(s, alerts, timeout)
+        Sink::Syslog(s) => send_syslog(s, alerts, timeout, permit)
             .map(|_| ())
             .map_err(|e| (0, e)),
     }
@@ -823,8 +855,14 @@ impl Outbox {
         };
     }
     /// One warning per sink that failed, with what is kept for the next call.
-    pub fn deliver(&mut self, sinks: &[Sink], alerts: &[Alert], timeout: Duration) -> Vec<String> {
-        self.deliver_with(sinks, alerts, timeout, &platform_tls_config)
+    pub fn deliver(
+        &mut self,
+        sinks: &[Sink],
+        alerts: &[Alert],
+        timeout: Duration,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> Vec<String> {
+        self.deliver_with(sinks, alerts, timeout, &platform_tls_config, permit)
     }
     fn deliver_with(
         &mut self,
@@ -832,6 +870,7 @@ impl Outbox {
         alerts: &[Alert],
         timeout: Duration,
         tls: &dyn Fn() -> Result<Arc<ClientConfig>, String>,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
     ) -> Vec<String> {
         self.pending.resize_with(sinks.len(), Vec::new);
         let mut warnings = vec![];
@@ -843,7 +882,7 @@ impl Outbox {
             if pending.is_empty() {
                 continue;
             }
-            let Err((sent, e)) = send(sink, pending, timeout, tls) else {
+            let Err((sent, e)) = send(sink, pending, timeout, tls, permit) else {
                 pending.clear();
                 changed |= kept > 0;
                 continue;
@@ -872,6 +911,23 @@ impl Outbox {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The delivery shims keep the tests' call shape: a notify permit is minted locally.
+    fn with_permit<R>(
+        f: impl FnOnce(&crate::authority::Permit<'_, crate::authority::Observe>) -> R,
+    ) -> R {
+        let gate = crate::core::Gate::unlimited();
+        let effective = crate::policy::Policy::default().resolve();
+        let mut cx =
+            crate::authority::Cx::new(&gate, crate::authority::Lease::unbounded(&effective));
+        let permit = cx
+            .authorize::<crate::authority::Observe>(crate::policy::Technique::Notify)
+            .expect("the default policy allows notifications");
+        f(&permit)
+    }
+    fn deliver(sinks: &[Sink], alerts: &[Alert], timeout: std::time::Duration) -> Vec<String> {
+        with_permit(|permit| super::deliver(sinks, alerts, timeout, permit))
+    }
+
     use super::*;
     use std::net::TcpListener;
 
@@ -1198,7 +1254,14 @@ pub(crate) mod tests {
         let mut outbox = Outbox::default();
         let (port, server) = http_server("500 Internal Server Error");
         let queued = Sink::webhook(&format!("http://127.0.0.1:{port}/s3cret")).unwrap();
-        let w = outbox.deliver(&[queued], &[alert("x", "y")], Duration::from_secs(2));
+        let w = with_permit(|permit| {
+            outbox.deliver(
+                &[queued],
+                &[alert("x", "y")],
+                Duration::from_secs(2),
+                permit,
+            )
+        });
         server.join().unwrap();
         assert!(w.len() == 1 && !w[0].contains("s3cret"), "{w:?}");
 
@@ -1237,18 +1300,18 @@ pub(crate) mod tests {
         let (first, second) = (alert("new-device", "one"), alert("port-opened", "two"));
         let mut outbox = Outbox::default();
         let t = Duration::from_secs(2);
-        let w = outbox.deliver(&sinks, std::slice::from_ref(&first), t);
+        let w =
+            with_permit(|permit| outbox.deliver(&sinks, std::slice::from_ref(&first), t, permit));
         assert!(
             w.len() == 1 && w[0].contains("1 alerts not delivered, kept"),
             "{w:?}"
         );
         assert!(
-            outbox
-                .deliver(&sinks, std::slice::from_ref(&second), t)
+            with_permit(|permit| outbox.deliver(&sinks, std::slice::from_ref(&second), t, permit))
                 .is_empty()
         );
         // Nothing is left: a third call has nothing to send (and no server to send it to).
-        assert!(outbox.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| outbox.deliver(&sinks, &[], t, permit)).is_empty());
         let messages = server.join().unwrap().map(|request| {
             let body = request.split("\r\n\r\n").nth(1).unwrap();
             serde_json::from_str::<Alert>(body).unwrap().message
@@ -1290,7 +1353,8 @@ pub(crate) mod tests {
         let (sinks, server) = receiver(&["500 Internal Server Error", "204 No Content"]);
         let mut outbox = Outbox::restore(&db, scope, &sinks);
         assert!(!db.exists(), "nothing to keep: nothing is written");
-        let w = outbox.deliver(&sinks, &[alert("new-device", "one")], t);
+        let w =
+            with_permit(|permit| outbox.deliver(&sinks, &[alert("new-device", "one")], t, permit));
         assert!(
             w.len() == 1 && w[0].contains("kept for the next cycle"),
             "{w:?}"
@@ -1305,19 +1369,19 @@ pub(crate) mod tests {
         assert!(!file.contains("token=secret") && !file.contains("127.0.0.1"));
         // A monitor of other targets on the same inventory has a queue of its own.
         let mut other = Outbox::restore(&db, "192.168.1.0/24", &sinks);
-        assert!(other.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| other.deliver(&sinks, &[], t, permit)).is_empty());
         assert_eq!(stored(scope).len(), 1);
         // The monitor is restarted: the queue comes from the inventory and goes out.
         drop(outbox);
         let mut outbox = Outbox::restore(&db, scope, &sinks);
-        assert!(outbox.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| outbox.deliver(&sinks, &[], t, permit)).is_empty());
         assert!(stored(scope).is_empty());
         assert_eq!(server.join().unwrap(), ["one", "one"]);
         // What was kept for a sink that is no longer configured is dropped, not sent elsewhere.
         let gone = [alert("port-opened", "for the old receiver")];
         crate::store::save_outbox(&db, scope, &[("sha256:gone".into(), &gone[..])]).unwrap();
         let mut outbox = Outbox::restore(&db, scope, &sinks);
-        assert!(outbox.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| outbox.deliver(&sinks, &[], t, permit)).is_empty());
         assert!(stored(scope).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1344,12 +1408,12 @@ pub(crate) mod tests {
             unread: true,
         };
         // The receiver is down: the new alert is kept, behind the one that was stored.
-        outbox.deliver(&sinks, &[alert("new-device", "new")], t);
+        with_permit(|permit| outbox.deliver(&sinks, &[alert("new-device", "new")], t, permit));
         let kept: Vec<String> = (crate::store::load_outbox(&db, scope).unwrap().into_iter())
             .map(|(_, a)| a.message)
             .collect();
         assert_eq!(kept, ["stored", "new"]);
-        assert!(outbox.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| outbox.deliver(&sinks, &[], t, permit)).is_empty());
         assert_eq!(server.join().unwrap(), ["new", "stored", "new"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1366,10 +1430,11 @@ pub(crate) mod tests {
         let (sinks, server) = receiver(&["500 Internal Server Error", "204 No Content"]);
         let mut outbox = Outbox::restore(&db, "10.0.0.0/24", &sinks);
         let t = Duration::from_secs(2);
-        let w = outbox.deliver(&sinks, &[alert("new-device", "one")], t);
+        let w =
+            with_permit(|permit| outbox.deliver(&sinks, &[alert("new-device", "one")], t, permit));
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(outbox.stale && outbox.pending[0].len() == 1);
-        assert!(outbox.deliver(&sinks, &[], t).is_empty());
+        assert!(with_permit(|permit| outbox.deliver(&sinks, &[], t, permit)).is_empty());
         assert!(outbox.pending[0].is_empty());
         assert_eq!(server.join().unwrap(), ["one", "one"]);
         std::fs::remove_file(&blocker).unwrap();
@@ -1385,12 +1450,15 @@ pub(crate) mod tests {
         let (port, server) = https_server(cert, key, "204 No Content");
         let sink = Sink::webhook(&format!("https://127.0.0.1:{port}/hook")).unwrap();
         let a = alert("new-device", "New device 10.0.0.5");
-        let w = deliver_with(
-            &[sink],
-            std::slice::from_ref(&a),
-            Duration::from_secs(5),
-            &trusting(&ca),
-        );
+        let w = with_permit(|permit| {
+            deliver_with(
+                &[sink],
+                std::slice::from_ref(&a),
+                Duration::from_secs(5),
+                &trusting(&ca),
+                permit,
+            )
+        });
         assert!(w.is_empty(), "{w:?}");
         let req = server.join().unwrap();
         assert!(req.starts_with("POST /hook HTTP/1.1\r\n"), "{req}");
@@ -1443,12 +1511,15 @@ pub(crate) mod tests {
         let (ca, cert, key) = test_pki("10.0.0.1");
         let (port, server) = https_server(cert, key, "204 No Content");
         let sink = Sink::webhook(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let w = deliver_with(
-            &[sink],
-            &[alert("new-device", "x")],
-            Duration::from_secs(5),
-            &trusting(&ca),
-        );
+        let w = with_permit(|permit| {
+            deliver_with(
+                &[sink],
+                &[alert("new-device", "x")],
+                Duration::from_secs(5),
+                &trusting(&ca),
+                permit,
+            )
+        });
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
             w[0].contains("rejected") && w[0].contains("IP address"),

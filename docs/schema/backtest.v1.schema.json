@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:backtest:v1",
+  "title": "Backtest",
+  "description": "Output of backtest --format json: today's detection rules re-run over the scans already in the inventory, compared with what each scan reported when it was saved. new is what the rules would add, gone is what they no longer raise, and without_stored_findings counts scans that cannot be compared.",
+  "type": "object",
+  "required": [
+    "schema",
+    "scans",
+    "without_stored_findings",
+    "new",
+    "gone",
+    "rules",
+    "hosts",
+    "findings_now",
+    "findings_then",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/backtest/v1"
+    },
+    "scans": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "description": "Scan ids examined, oldest first"
+    },
+    "without_stored_findings": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Scans whose stored findings could not be read; counted, not compared"
+    },
+    "hosts": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "findings_now": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Findings the current rules raise across the window"
+    },
+    "findings_then": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Findings the scans stored when they were saved"
+    },
+    "new": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/delta"
+      }
+    },
+    "gone": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/delta"
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule_id",
+          "severity",
+          "now_scans",
+          "then_scans",
+          "new",
+          "gone"
+        ],
+        "properties": {
+          "rule_id": {
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ]
+          },
+          "now_scans": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "then_scans": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "new": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gone": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "delta": {
+      "type": "object",
+      "required": [
+        "scan_id",
+        "scan_time",
+        "rule_id",
+        "severity",
+        "title",
+        "ip",
+        "evidence"
+      ],
+      "properties": {
+        "scan_id": {
+          "type": "integer"
+        },
+        "scan_time": {
+          "type": "integer",
+          "description": "Unix seconds"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "info",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "ip": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "evidence": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

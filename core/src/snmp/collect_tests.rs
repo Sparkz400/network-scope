@@ -10,6 +10,18 @@ use crate::{
 };
 use std::sync::atomic::Ordering;
 
+/// The old four-argument helper: mints the observe permit the collection now takes.
+async fn collect(
+    ip: std::net::IpAddr,
+    config: &SnmpConfig,
+    safe: bool,
+    port_timeout_ms: u32,
+    gate: &Gate,
+) -> Result<Collected, String> {
+    let policy = crate::policy::Policy::default();
+    super::collect(ip, config, safe, port_timeout_ms, gate, &policy).await
+}
+
 fn config(credentials: Credentials, agent: std::net::SocketAddr) -> SnmpConfig {
     SnmpConfig {
         credentials,

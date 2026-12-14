@@ -550,6 +550,63 @@ pub fn identifier_of_legacy_key(key: &str) -> Option<Identifier> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ratchet (PLAN.md W3 stage 2): only the import path may declare a name, because only an
+    /// import carries text an operator wrote. A scan-derived string that reached `DeclaredName`
+    /// would let a hostile device claim a name the operator "declared" — the one laundering edge in
+    /// the whole identity model. This fails when a new construction site appears, so the decision
+    /// has to be made in a diff rather than discovered in production.
+    #[test]
+    fn only_the_import_path_declares_a_name() {
+        const ALLOWED: &[&str] = &["import/mod.rs", "identity.rs"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = vec![];
+        let mut walk = vec![root.clone()];
+        while let Some(dir) = walk.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk.push(path);
+                    continue;
+                }
+                if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let hits = text.matches("IdKind::DeclaredName").count();
+                    if hits == 0 {
+                        continue;
+                    }
+                    let relative = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !ALLOWED.contains(&relative.as_str()) {
+                        offenders.push(format!("{relative} ({hits})"));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "names may only be declared by an import; found IdKind::DeclaredName in: {offenders:?}"
+        );
+    }
+
+    /// The import path must mark its names as operator text, so the taint is visible where it
+    /// matters rather than only in the enum's documentation.
+    #[test]
+    fn an_imported_declared_name_is_operator_text() {
+        let text = crate::text::OperatorText::from_import("PC-01.corp.local");
+        assert_eq!(text.as_str(), "PC-01.corp.local");
+        // The same bytes from a device are a different type (and cannot be an OperatorText).
+        let device = crate::text::DeviceText::new("PC-01.corp.local");
+        assert_eq!(device.as_str(), text.as_str());
+    }
     use crate::{devices, passive::Observation, scan::Host};
     use std::collections::BTreeMap;
 

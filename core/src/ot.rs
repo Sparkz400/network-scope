@@ -5,6 +5,7 @@
 //! Requests are built and sent only through [`readonly`]: its allow-listed request types are
 //! the only values the socket wrappers accept, so a write or control service is a type error
 //! (see the module documentation there).
+pub mod diff;
 pub(crate) mod extra;
 pub(crate) mod opcua;
 pub mod readonly;
@@ -71,6 +72,19 @@ pub(crate) fn connect_error(e: std::io::Error) -> String {
 /// that could not be connected to this time: the back-off treats them like any open port that
 /// stops answering.
 pub async fn identify(h: &mut Host, s: &Settings, gate: &Gate) -> Vec<u16> {
+    // The permit for every OT request this pass sends. `OtRead` ranks with `Observe`, so the
+    // default policy allows it; a stricter policy refuses here, once, instead of at each send.
+    let effective = s.policy.resolve();
+    let mut cx = crate::authority::Cx::new(gate, crate::authority::Lease::unbounded(&effective));
+    let permit =
+        match cx.authorize::<crate::authority::OtRead>(crate::policy::Technique::OtIdentify) {
+            Ok(permit) => permit,
+            Err(denial) => {
+                h.identity.insert("ot.refused".into(), denial.explain());
+                return vec![];
+            }
+        };
+    let permit = &permit;
     let mut unreachable = vec![];
     for (protocol, port) in TARGETS {
         let udp = UDP_TARGETS.contains(&port);
@@ -95,15 +109,15 @@ pub async fn identify(h: &mut Host, s: &Settings, gate: &Gate) -> Vec<u16> {
         let log = gate.log();
         let task = async {
             match port {
-                502 => modbus(h.ip, s.modbus_unit, log).await.map(Some),
-                102 => s7(h.ip, s.s7_rack, s.s7_slot, gate).await.map(Some),
-                4840 => opcua::discover(h.ip, gate).await.map(Some),
-                44818 => enip(h.ip, log).await.map(Some),
-                9600 => extra::fins(SocketAddr::new(h.ip, 9600), log).await,
-                1911 => extra::fox(h.ip, log).await.map(Some),
-                1883 => extra::mqtt(h.ip, log).await.map(Some),
-                3671 => extra::knx(SocketAddr::new(h.ip, 3671), log).await,
-                _ => bacnet(SocketAddr::new(h.ip, 47808), log).await,
+                502 => modbus(h.ip, s.modbus_unit, log, permit).await.map(Some),
+                102 => s7(h.ip, s.s7_rack, s.s7_slot, gate, permit).await.map(Some),
+                4840 => opcua::discover(h.ip, gate, permit).await.map(Some),
+                44818 => enip(h.ip, log, permit).await.map(Some),
+                9600 => extra::fins(SocketAddr::new(h.ip, 9600), log, permit).await,
+                1911 => extra::fox(h.ip, log, permit).await.map(Some),
+                1883 => extra::mqtt(h.ip, log, permit).await.map(Some),
+                3671 => extra::knx(SocketAddr::new(h.ip, 3671), log, permit).await,
+                _ => bacnet(SocketAddr::new(h.ip, 47808), log, permit).await,
             }
         };
         match tokio::time::timeout(identify_timeout(port, s.port_timeout), task).await {
@@ -157,6 +171,14 @@ pub(crate) fn tcp_more_targets(s: &Settings) -> Vec<(&'static str, u16, TcpMore)
     out
 }
 async fn identify_tcp_more(h: &mut Host, s: &Settings, gate: &Gate) -> Vec<u16> {
+    let effective = s.policy.resolve();
+    let mut cx = crate::authority::Cx::new(gate, crate::authority::Lease::unbounded(&effective));
+    let permit =
+        match cx.authorize::<crate::authority::OtRead>(crate::policy::Technique::OtIdentify) {
+            Ok(permit) => permit,
+            Err(_) => return vec![],
+        };
+    let permit = &permit;
     let mut unreachable = vec![];
     for (protocol, port, request) in tcp_more_targets(s) {
         if !h.open.contains(&port) {
@@ -167,10 +189,17 @@ async fn identify_tcp_more(h: &mut Host, s: &Settings, gate: &Gate) -> Vec<u16> 
         let log = gate.log();
         let task = async {
             match request {
-                TcpMore::FinsTcp => extra::fins_tcp(SocketAddr::new(h.ip, 9600), log).await,
-                TcpMore::Melsec => extra::melsec(SocketAddr::new(h.ip, port), log).await,
+                TcpMore::FinsTcp => extra::fins_tcp(SocketAddr::new(h.ip, 9600), log, permit).await,
+                TcpMore::Melsec => extra::melsec(SocketAddr::new(h.ip, port), log, permit).await,
                 TcpMore::Dnp3(address) => {
-                    extra::dnp3(SocketAddr::new(h.ip, 20000), address, s.dnp3_master, log).await
+                    extra::dnp3(
+                        SocketAddr::new(h.ip, 20000),
+                        address,
+                        s.dnp3_master,
+                        log,
+                        permit,
+                    )
+                    .await
                 }
             }
         };
@@ -211,20 +240,29 @@ fn no_listener(e: &std::io::Error) -> bool {
         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
     )
 }
-async fn modbus(ip: IpAddr, unit: u8, log: &Arc<SentLog>) -> Result<Fields, String> {
+async fn modbus(
+    ip: IpAddr,
+    unit: u8,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let socket = OtStream::connect((ip, 502))
         .await
         .map_err(connect_error)?
         .with_log(log.clone());
-    modbus_stream(socket, unit).await
+    modbus_stream(socket, unit, permit).await
 }
-async fn modbus_stream(socket: impl Into<OtStream>, unit: u8) -> Result<Fields, String> {
+async fn modbus_stream(
+    socket: impl Into<OtStream>,
+    unit: u8,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = socket.into();
     socket
-        .send(&ModbusRequest::new(
-            unit,
-            ModbusFunction::ReadDeviceIdentification,
-        ))
+        .send(
+            &ModbusRequest::new(unit, ModbusFunction::ReadDeviceIdentification),
+            permit,
+        )
         .await
         .map_err(|e| e.to_string())?;
     let mut header = [0u8; 7];
@@ -277,17 +315,152 @@ pub(crate) fn parse_modbus(b: &[u8]) -> Result<Fields, String> {
     }
     Ok(result)
 }
-async fn enip(ip: IpAddr, log: &Arc<SentLog>) -> Result<Fields, String> {
+/// What a read-only Modbus data read returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModbusData {
+    /// Holding or input registers, in request order.
+    Registers(Vec<u16>),
+    /// Coil or discrete-input states, in request order (bit 0 of the first byte is the first).
+    Bits(Vec<bool>),
+}
+
+/// Reads `request`'s address window from a Modbus/TCP device on port 502.
+///
+/// Read-only by construction: the request type cannot express a write (see `ot::readonly`), so
+/// there is no path here that could send one. The reply is bounded by the request's own count, so
+/// a hostile device cannot make the parser allocate more than was asked for.
+pub async fn modbus_read(
+    ip: IpAddr,
+    request: ModbusRequest,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+    log: &Arc<SentLog>,
+) -> Result<ModbusData, String> {
+    // The permit is the authority for this send: it carries the technique, its class and the
+    // session sequence, so a caller cannot reach this function without having been authorized.
+    let _ = permit.technique();
+    let socket = OtStream::connect((ip, 502))
+        .await
+        .map_err(connect_error)?
+        .with_log(log.clone());
+    modbus_read_stream(socket, request, permit).await
+}
+
+/// The stream form of [`modbus_read`], for a connection that already exists.
+pub async fn modbus_read_stream(
+    socket: impl Into<OtStream>,
+    request: ModbusRequest,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<ModbusData, String> {
+    let mut socket = socket.into();
+    socket
+        .send(&request, permit)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut header = [0u8; 7];
+    socket
+        .read_exact(&mut header)
+        .await
+        .map_err(|e| e.to_string())?;
+    if header[..4] != [0x4e, 0x53, 0, 0] || header[6] != request.unit() {
+        return Err("Mismatched transaction or unit".into());
+    }
+    let length = be16(&header, 4)? as usize;
+    if !(2..=254).contains(&length) {
+        return Err("Invalid Modbus length".into());
+    }
+    let mut body = vec![0; length - 1];
+    socket
+        .read_exact(&mut body)
+        .await
+        .map_err(|e| e.to_string())?;
+    parse_modbus_read(&body, &request)
+}
+
+/// Parses the PDU of a data-read reply. `request` is what was sent: the reply must answer that
+/// function and carry exactly the number of items asked for, so a short or padded answer is an
+/// error rather than a partial reading that looks complete.
+pub(crate) fn parse_modbus_read(
+    body: &[u8],
+    request: &ModbusRequest,
+) -> Result<ModbusData, String> {
+    let function = request.function();
+    if !function.is_address_read() {
+        return Err(format!("{} is not an address read", function.name()));
+    }
+    let code = function.function_code();
+    let Some(&first) = body.first() else {
+        return Err("Empty Modbus reply".into());
+    };
+    if first == code | 0x80 {
+        let exception = body.get(1).copied().unwrap_or(0);
+        return Err(format!("Modbus exception {exception}"));
+    }
+    if first != code {
+        return Err(format!(
+            "Modbus reply is for function {first:#04X}, not {code:#04X}"
+        ));
+    }
+    let wanted = usize::from(request.read_plan().count);
+    let Some(&len) = body.get(1) else {
+        return Err("Missing Modbus byte count".into());
+    };
+    let data = body
+        .get(2..2 + usize::from(len))
+        .ok_or("Truncated Modbus reply")?;
+    match function {
+        ModbusFunction::ReadHoldingRegisters | ModbusFunction::ReadInputRegisters => {
+            if data.len() != wanted * 2 {
+                return Err(format!(
+                    "Expected {wanted} registers, got {} bytes",
+                    data.len()
+                ));
+            }
+            Ok(ModbusData::Registers(
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect(),
+            ))
+        }
+        ModbusFunction::ReadCoils | ModbusFunction::ReadDiscreteInputs => {
+            if data.len() != wanted.div_ceil(8) {
+                return Err(format!(
+                    "Expected {wanted} bits ({} bytes), got {}",
+                    wanted.div_ceil(8),
+                    data.len()
+                ));
+            }
+            let mut bits = Vec::with_capacity(wanted);
+            for i in 0..wanted {
+                bits.push(data[i / 8] & (1 << (i % 8)) != 0);
+            }
+            Ok(ModbusData::Bits(bits))
+        }
+        ModbusFunction::ReadDeviceIdentification => {
+            Err("Use parse_modbus for the identification read".into())
+        }
+    }
+}
+
+async fn enip(
+    ip: IpAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let socket = OtStream::connect((ip, 44818))
         .await
         .map_err(connect_error)?
         .with_log(log.clone());
-    enip_stream(socket).await
+    enip_stream(socket, permit).await
 }
-async fn enip_stream(socket: impl Into<OtStream>) -> Result<Fields, String> {
+async fn enip_stream(
+    socket: impl Into<OtStream>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = socket.into();
     socket
-        .send(&EnipRequest::new(EnipCommand::ListIdentity))
+        .send(&EnipRequest::new(EnipCommand::ListIdentity), permit)
         .await
         .map_err(|e| e.to_string())?;
     let mut header = [0; 24];
@@ -351,7 +524,11 @@ pub(crate) fn parse_list_identity(b: &[u8]) -> Result<Fields, String> {
 }
 /// `Ok(None)`: no BACnet device answers there (port unreachable). Silence is left to the
 /// caller's timeout.
-async fn bacnet(target: SocketAddr, log: &Arc<SentLog>) -> Result<Option<Fields>, String> {
+async fn bacnet(
+    target: SocketAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Option<Fields>, String> {
     if !target.is_ipv4() {
         return Ok(None);
     }
@@ -365,7 +542,10 @@ async fn bacnet(target: SocketAddr, log: &Arc<SentLog>) -> Result<Option<Fields>
         .map_err(|e| e.to_string())?
         .with_log(log.clone());
     // Unicast Who-Is. Never a subnet-wide broadcast.
-    match socket.send(&BacnetRequest::new(BacnetService::WhoIs)).await {
+    match socket
+        .send(&BacnetRequest::new(BacnetService::WhoIs), permit)
+        .await
+    {
         Ok(_) => {}
         Err(e) if no_listener(&e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -432,8 +612,15 @@ pub(crate) fn parse_bacnet(b: &[u8]) -> Result<Fields, String> {
         ("vendor_id".into(), vendor.to_string()),
     ]))
 }
-async fn tpkt(socket: &mut OtStream, request: &S7Request) -> Result<Vec<u8>, String> {
-    socket.send(request).await.map_err(|e| e.to_string())?;
+async fn tpkt(
+    socket: &mut OtStream,
+    request: &S7Request,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Vec<u8>, String> {
+    socket
+        .send(request, permit)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut head = [0; 4];
     socket
         .read_exact(&mut head)
@@ -499,28 +686,35 @@ pub(crate) fn parse_szl(b: &[u8], seq: u8, id: u8, fields: &mut Fields) -> Resul
     }
     Ok(())
 }
-async fn s7(ip: IpAddr, rack: u8, slot: u8, gate: &Gate) -> Result<Fields, String> {
+async fn s7(
+    ip: IpAddr,
+    rack: u8,
+    slot: u8,
+    gate: &Gate,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let socket = OtStream::connect((ip, 102))
         .await
         .map_err(connect_error)?
         .with_log(gate.log().clone());
-    s7_stream(socket, rack, slot, gate).await
+    s7_stream(socket, rack, slot, gate, permit).await
 }
 async fn s7_stream(
     socket: impl Into<OtStream>,
     rack: u8,
     slot: u8,
     gate: &Gate,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
 ) -> Result<Fields, String> {
     let cr =
         S7Request::connection_request(rack, slot).ok_or("S7 rack must be 0–7 and slot 0–31")?;
     let mut socket = socket.into();
-    let response = tpkt(&mut socket, &cr).await?;
+    let response = tpkt(&mut socket, &cr, permit).await?;
     if response.get(5) != Some(&0xd0) {
         return Err("COTP connection refused".into());
     }
     gate.wait().await;
-    let response = tpkt(&mut socket, &S7Request::setup_communication()).await?;
+    let response = tpkt(&mut socket, &S7Request::setup_communication(), permit).await?;
     if response.get(7..9) != Some(&[0x32, 3][..]) || response.get(17..19) != Some(&[0, 0][..]) {
         return Err("S7 setup rejected".into());
     }
@@ -530,13 +724,57 @@ async fn s7_stream(
         (3, S7Szl::ComponentIdentification),
     ] {
         gate.wait().await;
-        let b = tpkt(&mut socket, &S7Request::read_szl(seq, szl)).await?;
+        let b = tpkt(&mut socket, &S7Request::read_szl(seq, szl), permit).await?;
         parse_szl(&b, seq, szl.id(), &mut fields)?;
     }
     Ok(fields)
 }
+/// A permit for the protocol tests: leaked so a test can hold one without threading a `Cx`
+/// through every call. Test-only; production code always mints its permit from the scan's gate.
+#[cfg(test)]
+pub(crate) fn test_permit() -> crate::authority::Permit<'static, crate::authority::OtRead> {
+    use crate::authority::{Cx, Lease, OtRead};
+    use std::sync::OnceLock;
+    static GATE: OnceLock<&'static crate::core::Gate> = OnceLock::new();
+    static EFFECTIVE: OnceLock<&'static crate::policy::Effective> = OnceLock::new();
+    let gate = GATE.get_or_init(|| Box::leak(Box::new(crate::core::Gate::unlimited())));
+    let effective =
+        EFFECTIVE.get_or_init(|| Box::leak(Box::new(crate::policy::Policy::default().resolve())));
+    let cx: &'static mut Cx<'static> =
+        Box::leak(Box::new(Cx::new(gate, Lease::unbounded(effective))));
+    cx.authorize::<OtRead>(crate::policy::Technique::OtIdentify)
+        .expect("the default policy allows OT identification")
+}
+
 #[cfg(test)]
 mod tests {
+    // The protocol functions take a permit; these shims keep the tests readable by minting the
+    // shared test permit. They exist only in the test module, so production signatures stay strict.
+    async fn modbus_stream(socket: impl Into<OtStream>, unit: u8) -> Result<Fields, String> {
+        let permit = test_permit();
+        super::modbus_stream(socket, unit, &permit).await
+    }
+    async fn enip_stream(socket: impl Into<OtStream>) -> Result<Fields, String> {
+        let permit = test_permit();
+        super::enip_stream(socket, &permit).await
+    }
+    async fn bacnet(
+        target: std::net::SocketAddr,
+        log: &std::sync::Arc<crate::sendlog::SentLog>,
+    ) -> Result<Option<Fields>, String> {
+        let permit = test_permit();
+        super::bacnet(target, log, &permit).await
+    }
+    async fn s7_stream(
+        socket: impl Into<OtStream>,
+        rack: u8,
+        slot: u8,
+        gate: &crate::core::Gate,
+    ) -> Result<Fields, String> {
+        let permit = test_permit();
+        super::s7_stream(socket, rack, slot, gate, &permit).await
+    }
+
     use super::*;
     use tokio::{
         io::AsyncWriteExt,
@@ -616,6 +854,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fields["vendor"], "PLC");
+        server.await.unwrap();
+    }
+    #[test]
+    fn modbus_registers_and_coils_decode_exactly_what_was_asked_for() {
+        // Holding registers: 3 registers, big-endian, in request order.
+        let request = ModbusRequest::read(1, ModbusFunction::ReadHoldingRegisters, 10, 3).unwrap();
+        let data =
+            parse_modbus_read(&[0x03, 6, 0x00, 0x2a, 0xff, 0xfe, 0x00, 0x01], &request).unwrap();
+        assert_eq!(data, ModbusData::Registers(vec![0x002a, 0xfffe, 0x0001]));
+        // Coils: bit 0 of the first byte is the first coil, and only the requested count is
+        // returned even when the byte holds spare bits.
+        let request = ModbusRequest::read(1, ModbusFunction::ReadCoils, 0, 4).unwrap();
+        let data = parse_modbus_read(&[0x01, 1, 0b0000_1101], &request).unwrap();
+        assert_eq!(data, ModbusData::Bits(vec![true, false, true, true]));
+        // An exception reply is an error naming the code, not a reading. Function 0x03 with code
+        // 0x02: the high bit of the function byte says "exception".
+        let registers =
+            ModbusRequest::read(1, ModbusFunction::ReadHoldingRegisters, 10, 3).unwrap();
+        let err = parse_modbus_read(&[0x83, 0x02], &registers).unwrap_err();
+        assert!(err.contains("exception 2"), "{err}");
+        // A reply for another function, a short body and a padded body are all errors.
+        assert!(parse_modbus_read(&[0x04, 2, 0, 1], &request).is_err());
+        assert!(parse_modbus_read(&[0x03, 2, 0, 1], &request).is_err());
+        assert!(parse_modbus_read(&[0x03, 4, 0, 1, 0, 2, 0, 3], &request).is_err());
+        // A count of zero bytes is not a valid answer to a one-item read.
+        assert!(parse_modbus_read(&[0x03, 0], &request).is_err());
+        assert!(parse_modbus_read(&[], &request).is_err());
+        // The identification read is not decoded by this parser.
+        let id = ModbusRequest::new(1, ModbusFunction::ReadDeviceIdentification);
+        assert!(parse_modbus_read(&[0x2b, 0x0e, 1], &id).is_err());
+    }
+    #[tokio::test]
+    async fn modbus_read_stream_validates_the_answered_unit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 12];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [0x4e, 0x53, 0, 0, 0, 6, 9, 0x04, 0, 5, 0, 2]);
+            // Unit 9, function 0x04, two registers: 0x1234 and 0x5678.
+            socket
+                .write_all(&[0x4e, 0x53, 0, 0, 0, 7, 9, 0x04, 4, 0x12, 0x34, 0x56, 0x78])
+                .await
+                .unwrap();
+        });
+        let request = ModbusRequest::read(9, ModbusFunction::ReadInputRegisters, 5, 2).unwrap();
+        let gate = Gate::unlimited();
+        let effective = crate::policy::Policy::default().resolve();
+        let mut cx =
+            crate::authority::Cx::new(&gate, crate::authority::Lease::unbounded(&effective));
+        let permit = cx
+            .authorize::<crate::authority::OtRead>(crate::policy::Technique::OtContentRead)
+            .unwrap();
+        let data = modbus_read_stream(TcpStream::connect(address).await.unwrap(), request, &permit)
+            .await
+            .unwrap();
+        assert_eq!(data, ModbusData::Registers(vec![0x1234, 0x5678]));
         server.await.unwrap();
     }
     #[test]

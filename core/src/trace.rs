@@ -190,7 +190,9 @@ pub async fn trace_udp(
             let permit = blocking.acquire_owned().await.map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                crate::platform::udp_hop(ip, ttl, timeout_ms)
+                let allowed =
+                    crate::authority::Allowed::explicit(crate::policy::Technique::Traceroute);
+                crate::platform::udp_hop(ip, ttl, timeout_ms, allowed)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -219,7 +221,10 @@ pub async fn trace(
             let permit = blocking.acquire_owned().await.map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                crate::platform::hop(ip, ttl, timeout_ms, id)
+                // The trace command is explicit: its TTL sweep is the technique it names.
+                let allowed =
+                    crate::authority::Allowed::explicit(crate::policy::Technique::Traceroute);
+                crate::platform::hop(ip, ttl, timeout_ms, id, allowed)
             })
             .await
             .map_err(|e| e.to_string())?

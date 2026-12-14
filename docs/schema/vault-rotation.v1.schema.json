@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:vault-rotation:v1",
+  "title": "Vault passphrase rotation",
+  "description": "Output of vault rotate --format json: the container that was re-sealed under a new passphrase, the file count, and both digests. Neither passphrase appears in the document.",
+  "type": "object",
+  "required": [
+    "schema",
+    "path",
+    "files",
+    "digest",
+    "previous"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/vault-rotation/v1"
+    },
+    "path": {
+      "type": "string"
+    },
+    "files": {
+      "type": "integer"
+    },
+    "digest": {
+      "type": "string",
+      "description": "Digest of the new container"
+    },
+    "previous": {
+      "type": "string",
+      "description": "Digest of the container that was replaced"
+    }
+  }
+}

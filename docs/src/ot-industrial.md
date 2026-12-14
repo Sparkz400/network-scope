@@ -26,6 +26,7 @@ In the desktop, select **Use industrial ports** and enable nonresponders to find
 Details and limits:
 
 - **S7**: segmented SZLs, denied access and unsupported devices return explicit errors. No S7plus, authentication, program/block access or control operations.
+- **Modbus data reads**: the allow-list in `ot::readonly` now also holds Read Coils (0x01), Read Discrete Inputs (0x02), Read Holding Registers (0x03) and Read Input Registers (0x04), each with a bounded address window (at most 2000 bits or 125 registers, and never past address 65535). These are the read half of the same allow-list: the write function codes 0x05, 0x06, 0x0F and 0x10 still have no value in the types, so a write still cannot be expressed. `--ot` identification continues to send only Read Device Identification; the data reads are the library entry point (`ot::modbus_read`) for the content-read capability, and no scan sends them yet.
 - **2222/tcp**: only an SSH greeting leads to SSH probing; anything else is treated as industrial (EtherNet/IP) and gets the `ot-reachable` finding.
 - **BACnet/IP**: waits the port timeout clamped to 200-2000 ms; ICMP port unreachable means "no BACnet" without an error. Silent hosts get this Who-Is only when nonresponders are scanned (the CLI does with `--ot`), so a device that answers only BACnet/IP is found; each silent address costs at most that wait. No broadcast and no property writes. IPv6 BACnet and forwarded/router NPDU forms are not supported.
 - **OPC UA**: only unsecured sessionless discovery is supported; servers denying it produce errors. The product URI is not a verified manufacturer identity. Discovery certificates are inventory data, not trusted certificates. Message sizes, chunk counts and parser recursion are bounded.
@@ -135,3 +136,31 @@ The lab replay test of this feature learns `modbus_test_data_part1.pcap`, inject
 ## Protocol references
 
 [OPC UA mappings](https://reference.opcfoundation.org/specs/OPC-10000-6/full), [Modbus specification](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf), [Npcap API](https://npcap.com/guide/wpcap/pcap.html).
+
+## Program diff: what changed on a PLC since last week
+
+Read-only OT identification returns more than "a PLC is there": S7 reports its module and component
+identification (order number, firmware revision, serial), CIP reports its identity object, Modbus its
+device-identification objects, OPC UA its build info and endpoints. Those strings are the closest a
+read-only tool gets to a program fingerprint — and they move when a device is reprogrammed, replaced
+or updated.
+
+```console
+network-scope diff 41 57 --ot            # text: what changed, grouped by class
+network-scope diff 41 57 --ot --format json
+network-scope diff 41 57 --ot --fail-on-findings
+```
+
+Each changed field is classified, and every class carries its own reading:
+
+| Class | Example | Proves | Does **not** prove |
+|---|---|---|---|
+| `firmware` | `ENIP.revision` | the reported revision changed | that the control logic changed |
+| `hardware` | `S7.module_ident.order_number` | a module, package or CPU was replaced or re-ordered | that the program changed |
+| `identity` | `Modbus.product_name` | the self-description changed | anything about the program |
+| `other` | `OPC UA.endpoints` | an exposed field changed | that it matters |
+
+A device whose OT identity **appeared or vanished** is reported separately: a PLC that stopped
+answering industrial protocols is as interesting as one whose firmware moved. And the report always
+ends with the limit that matters — read-only identification cannot see a logic change that leaves
+those strings identical, so "no OT identity changed" is *not* "the program is unchanged".

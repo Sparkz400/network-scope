@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:attack-graph:v1",
+  "title": "Attack graph",
+  "description": "Output of graph --format json: the nodes and edges one scan snapshot supports. Edges are potential: both endpoints answered, the move was not proved. Firewalls between segments are invisible to a scan, and no credential on any edge is assumed to work.",
+  "type": "object",
+  "required": [
+    "schema",
+    "targets",
+    "nodes",
+    "edges",
+    "tier0"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/attack-graph/v1"
+    },
+    "targets": {
+      "type": "string",
+      "description": "The targets the snapshot was scanned from"
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable id, e.g. host:10.0.0.5 or service:10.0.0.5:445"
+          },
+          "kind": {
+            "enum": [
+              "host",
+              "tier0",
+              "ot",
+              "data",
+              "remote",
+              "management",
+              "appliance"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "description": "What a person reads"
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "kind",
+          "hazard",
+          "evidence"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "exposes",
+              "lateral",
+              "reads-data",
+              "reads-process"
+            ]
+          },
+          "hazard": {
+            "enum": [
+              "observe",
+              "elicit",
+              "traverse",
+              "mutate",
+              "ot-read"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Why the edge exists, in the scan's own words"
+          },
+          "zone_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zone_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "crosses_zone": {
+            "type": "boolean"
+          },
+          "conduit_declared": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "tier0": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Hosts that are tier-0 authorities, nearest first"
+    },
+    "segmentation": {
+      "type": "object",
+      "description": "Present when graph --zones was used: how many edges cross a declared zone boundary and how many have no declared conduit",
+      "required": [
+        "crossings",
+        "undeclared",
+        "unzoned"
+      ],
+      "properties": {
+        "crossings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "undeclared": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unzoned": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

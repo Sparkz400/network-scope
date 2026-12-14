@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:kerberos-directory:v1",
+  "title": "Directory roast report",
+  "description": "Output of kerberos directory --format json: accounts the directory marks as AS-REP-roastable (userAccountControl 0x400000) or Kerberoastable (servicePrincipalName). Disabled accounts are excluded. No hash is captured (D6).",
+  "type": "object",
+  "required": [
+    "schema",
+    "base",
+    "inspected",
+    "asrep_roastable",
+    "kerberoastable",
+    "captured_hashes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/kerberos-directory/v1"
+    },
+    "base": {
+      "type": "string"
+    },
+    "inspected": {
+      "type": "integer",
+      "description": "Accounts returned by the search"
+    },
+    "asrep_roastable": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "kerberoastable": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "account",
+          "spns"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "spns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "captured_hashes": {
+      "const": 0
+    }
+  }
+}

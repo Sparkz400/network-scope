@@ -550,7 +550,11 @@ pub fn parse_offer(m: &[u8], xid: u32) -> Option<Offer> {
 
 /// Broadcasts one DHCPDISCOVER and collects every OFFER for `wait`. No REQUEST is ever sent, so
 /// no lease is taken, but a server may briefly reserve the address it offered. Needs local UDP port 68.
-pub fn dhcp_discover(wait: Duration, log: &crate::sendlog::SentLog) -> Result<Vec<Offer>, String> {
+pub fn dhcp_discover(
+    wait: Duration,
+    log: &crate::sendlog::SentLog,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+) -> Result<Vec<Offer>, String> {
     use std::time::Instant;
     let raw = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
         .map_err(|e| e.to_string())?;
@@ -562,6 +566,7 @@ pub fn dhcp_discover(wait: Duration, log: &crate::sendlog::SentLog) -> Result<Ve
     let xid = rand32();
     let mac = [0x02, 0x4e, 0x53, 0x00, rand32() as u8, rand32() as u8];
     log.record(PacketKind::DhcpDiscover, "DHCPDISCOVER broadcast");
+    let _ = permit.technique();
     sock.send_to(&dhcp_discover_packet(xid, mac), (Ipv4Addr::BROADCAST, 67))
         .map_err(|e| format!("broadcast failed: {e}"))?;
     let end = Instant::now() + wait;
@@ -715,7 +720,12 @@ async fn probe_with(
         };
         gate.wait_for(PacketKind::UdpProbe, describe(kind, port, data_probe))
             .await;
-        if let Err(e) = sock.send(&payload).await {
+        let Ok(permit) =
+            gate.authorize::<crate::authority::Observe>(crate::policy::Technique::UdpProbe)
+        else {
+            break;
+        };
+        if let Err(e) = crate::wire::udp_send_async(&sock, &payload, &permit).await {
             return match e.kind() {
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused => {
                     Probe {

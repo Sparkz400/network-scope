@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:rulepack:v1",
+  "title": "Rule pack",
+  "description": "Written by backtest --pack FILE: a backtest result together with the rules and feeds that produced it, so a recipient can check whether re-running the backtest gives the same answer (backtest --verify-pack FILE).",
+  "type": "object",
+  "required": [
+    "schema",
+    "created",
+    "provenance",
+    "rules_source",
+    "backtest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/rulepack/v1"
+    },
+    "created": {
+      "type": "integer",
+      "description": "Unix seconds"
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "tool",
+        "rules",
+        "feeds",
+        "combined"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "feeds": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "combined": {
+          "type": "string",
+          "description": "sha256 over the tool and every entry"
+        }
+      }
+    },
+    "rules_source": {
+      "type": "object",
+      "required": [
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "description": "sha256 of the detection rule source"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "backtest": {
+      "type": "object",
+      "description": "The backtest the pack was made for; see backtest.v1.schema.json",
+      "required": [
+        "scans",
+        "new",
+        "gone",
+        "rules"
+      ],
+      "properties": {
+        "scans": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "new": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "gone": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -676,6 +676,44 @@ mod tests {
     /// `--record` writes the payloads of the scan as pcapng, honestly labelled, and the file
     /// reads back as frames that hold the HTTP request and its reply.
     #[test]
+    fn the_protocol_filter_reaches_the_plan_and_a_bad_name_is_refused() {
+        // A dry run with a filter plans no probe for the filtered-out protocol.
+        let out = std::env::temp_dir().join(format!("ns-protocols-{}.json", std::process::id()));
+        run(&args(&[
+            "scan",
+            "127.0.0.1",
+            "--ports",
+            "445",
+            "--protocols",
+            "http",
+            "--dry-run",
+            "--format",
+            "json",
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let doc = std::fs::read_to_string(&out).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let text = json.to_string();
+        assert!(
+            !text.contains("\"smb\""),
+            "the smb probe must not be planned: {text}"
+        );
+        let _ = std::fs::remove_file(&out);
+        // A name that is not a protocol shape is refused with the option named.
+        let err = run(&args(&[
+            "scan",
+            "127.0.0.1",
+            "--protocols",
+            "http smb",
+            "--dry-run",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--protocols"), "{err}");
+    }
+
+    #[test]
     fn record_writes_the_payloads_of_the_scan_as_pcapng() {
         let (_listener, port) = http_listener();
         let dir = std::env::temp_dir().join(format!("ns-record-cli-{}", std::process::id()));

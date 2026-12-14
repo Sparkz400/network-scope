@@ -18,6 +18,9 @@ network-scope search QUERY [--top N] [--format text|json]   Where an address, MA
 network-scope wol MAC [--broadcast IPV4] [--dry-run]   Wake-on-LAN: one magic packet to the broadcast address (only on request)
 network-scope diff OLD_ID NEW_ID [--format lines|json|text] [--ignore KEY,KEY] [--db FILE]
         [--fail-on-findings [--min-severity low]]
+        --ot                                    Compare the OT identity of the devices instead:
+                                                what the read-only probes reported changed, and
+                                                what that does and does not prove
 network-scope changes [--since last|7d|2026-11-01] [--format text|json]   New, gone and changed devices, new and resolved risks
 network-scope baseline approve [SCAN_ID]       Approve the devices of a completed scan as the expected devices
 network-scope baseline set DEVICE [--owner TEXT] [--tag a,b] [--untag a,b]
@@ -65,14 +68,85 @@ network-scope ot-listen --pcap FILE | --interface ID --model FILE [--maintenance
         [--format json|text] [--fail-on-findings]   Report what the model has not seen: a new station, a first
                                                write, a Stop outside the window (receive-only)
 network-scope ot-assets ID [--format json|csv]  OT asset inventory from a passive capture
+network-scope ot-read TARGET [--read holding|input|coils|discrete] [--start N] [--count N] [--unit N]
+                                               Read-only Modbus/TCP register or coil window (port 502);
+                                               one read from the allow-list, never a write
 network-scope devices ID [--format json|csv]   One record per device (active + passive merged)
 network-scope devices --history MAC|IP [--format text|json]   Timeline of one device across saved scans
 network-scope topology ID [--format ascii|dot] Network path map from traceroute data
 network-scope trace TARGET [--max-hops 20] [--timeout 1000] [--fast --trace-method udp|tcp --trace-port N]
 network-scope probes [--probes FILE]           List the TCP and UDP probe database
 network-scope probes validate FILE             Load a probe file like a scan would, then lint it
+network-scope emit [--sensor lab|span] [--family suricata,zeek,sigma,kql] [--probes FILE]
+                                               Detection pack for what this scanner can send (no traffic;
+                                               rules for a named sensor profile, plus what it cannot see)
+network-scope vault seal FILE... --output FILE --engagement NAME [--tier 0|1|2|3]
+network-scope vault open FILE --output DIR      Open a container (passphrase from the environment)
+network-scope vault verify FILE                 Check every chunk without writing anything
+network-scope vault info FILE                   Header only: tier, dates, digest (no passphrase)
+network-scope vault shred FILE                  Overwrite once and remove, with a receipt
+network-scope vault audit [SCAN]                What an adversary would do with this engagement
+                                                (ranked: tier0, OT, credential capture, remote access)
+network-scope auth-check --target HOST[:389] --user USER --password-env VAR --lockout-threshold N
+                                               One LDAP bind, after a lockout preflight (never on argv)
+network-scope auth-check --protocol smb --target HOST[:445] --user USER --password-env VAR
+                                               The same check as an SMB NTLMv2 login
+network-scope auth-check --target HOST[:389] --creds FILE --spray --lockout-threshold N
+                                               Try a credential list under the recorded lockout plan
+network-scope route parse SOCKS5://HOST:PORT[,SOCKS5://...]  Validate a pivot route (no traffic)
+network-scope route check SOCKS5://HOST:PORT --target HOST:PORT
+                                               Dial the whole chain and report the round trip
+network-scope web mutate URL [--cleanup always|on-failure|never] [--dry-run]
+                                               Write a marker beside the path, read it back, delete it (needs lab/yolo)
+network-scope web discover URL [--pages N] [--max-probes N] [--no-probes] [--format json]
+                                               Header, reflection, redirect and method observations (each with what it does not prove)
+network-scope web crawl URL [--pages N] [--depth N] [--delay MS] [--no-robots] [--format json]
+                                               Scope-limited crawl of one origin (robots.txt respected)
+network-scope web get URL [--insecure] [--no-follow] [--max-body N]
+                                               One HTTP/1.1 fetch (redirects stay on the same host)
+network-scope vault rotate --vault FILE
+                                               Re-seal an engagement under a new passphrase (both from env vars)
+network-scope vault close DIR --vault FILE [--engagement NAME] [--tier N] [--keep-plaintext]
+                                               Seal every file the engagement left outside its container, then
+                                               shred the plaintext; exit 1 while any plaintext remains
+network-scope module run DIR [--format json]
+                                               Run a sandboxed WASM module (manifest + code) under the policy
+network-scope module check DIR
+                                               Validate a module's manifest and compilation without running it
+network-scope backtest [--db FILE] [--days N] [--keep N] [--format json]
+                     [--pack FILE] [--verify-pack FILE]
+    Re-runs today's detection rules over the scans already in the inventory and reports the
+    difference: findings they would add, and stored findings they no longer raise. --days
+    (default 30) is the window, --keep (default 500) the most scans to examine. --pack writes the
+    result with the rules and feeds that produced it; --verify-pack checks a pack against the rules
+    in use now and names every difference.
+network-scope host inventory [--format json]
+                                               Read-only telemetry for this machine (sockets, accounts, autoruns)
+network-scope kerberos asrep --kdc HOST[:88] --realm REALM --users a,b | --user-file FILE
+                                               Which principals the KDC answers without pre-auth (no hash kept)
+network-scope kerberos asrep ... --capture-hashes --vault FILE [--engagement NAME]
+                                               Opt in: seal the AS-REP blobs into an encrypted vault (D6)
+network-scope kerberos directory --ldap HOST[:389] --base dc=corp,dc=local [--user U --password-env VAR]
+                                               AS-REP-roastable and Kerberoastable accounts from the directory
+network-scope kerberos adcs --ldap HOST[:389] --domain corp.local [--user U --password-env VAR]
+                                               Certificate templates that grant a domain login (ESC1-ESC3)
+network-scope graph [SCAN] [--from NODE] [--to tier0|ot|data|remote|management] [--format dot|json]
+                                               Attack graph of a stored scan; a path is a list of potential moves
+network-scope graph [SCAN] --base OLD_ID [--format json]
+                                               What the graph gained since an older scan: nodes, edges and new
+                                               paths to a tier-0 authority, and what went away
+network-scope graph [SCAN] --zones FILE        Mark the edges that cross a zone boundary and report the
+                                               crossings the segmentation model declares no conduit for
+network-scope oob listen [--bind IP] [--port N] [--dns-port N] [--seconds N] [--token T]
+                                               Out-of-band listener: records callbacks carrying the token
+network-scope oob url --payload ID [--bind IP] [--port N] [--token T]
+                                               The callback URL to inject for one payload; a hit that
+                                               names the payload ties the callback to that probe
 network-scope probes lint [FILE]               Safety lint (OT/printer ports, write-like payloads, size,
                                                regex shape); default: the built-in data/probes.json
+network-scope policy list                      Every technique id, category, hazard class and who sends it
+network-scope policy show [--policy P] [--max-hazard H] [--only ID,..] [--skip ID,..]
+                                               What a run with these dials would allow, and the reason for each refusal
 network-scope fingerprints export-unknown [SCAN_ID] [--output FILE]
                                                Banners nothing identified, from the local store, as JSON
                                                to review and redact (never uploaded)
@@ -117,6 +191,10 @@ Scan options:
   --trace-method icmp|tcp|udp  Traceroute method (implies --trace; tcp/udp only with --fast)
   --trace-port N  TCP traceroute port (default: first open port; never OT or printer ports)
   --probes FILE   Extra service probes (TCP and UDP), merged over data/probes.json by name
+  --protocols LIST  Run the service detectors for these protocols only (e.g. http,tls,smb; the
+                  default runs every detector). The filter matches a detector's name or its stem,
+                  so http selects http-get; it never turns an identified service into silence, it
+                  only stops the further probes.
   --cves FILE     Extra CVE/CPE rules, merged over data/cves.json by id; any command
   --feeds FILE    KEV/EPSS cache (default: feeds.json next to the user cves.json); any command
   --nvd FILE      NVD cache (default: nvd.json next to feeds.json); any command
@@ -171,6 +249,60 @@ Scan options:
   --interface ID --source-ip IPV4 --source-mac MAC  Required for SYN, ARP sweep, TCP trace
                   scan: --interface A,B --source-ip X,Y --source-mac M1,M2 uses several interfaces (paired by position)
   --unit 1 --rack 0 --slot 2   Modbus unit and S7 addressing
+  --sensor lab|span  emit: the deployment the pack is compiled for (lab sees everything; span is a mirror
+                  with TLS left encrypted)
+  --family suricata,zeek,sigma,kql  emit: which families to render (default: the profile's)
+  --verify-capture FILE  emit: check the rules against a recorded scan (--record-wire); needs Suricata,
+                  and without it the pack stays unverified rather than claiming a check
+  --suricata PATH  emit: the Suricata binary to verify with (default: suricata on PATH)
+  --tier 0|1|2|3  vault seal: 0 full, 1 text with MACs redacted (binaries refused), 2 metadata and
+                  hashes only, 3 hashes only without names
+  --engagement NAME  vault seal: the engagement this container belongs to
+  --route SPEC  route: the route to parse or check (or give it as the positional argument)
+  --target HOST:PORT  route check: what the chain should reach; auth-check: the server (port defaults
+                  to 389 for LDAP and 445 for SMB)
+  --insecure  web get: skip certificate verification (an internal self-signed host)
+  --no-follow  web get: do not follow redirects
+  --pages N  web crawl: the most pages fetched (default 200)
+  --depth N  web crawl: how many links away from the start to follow (default 3)
+  --cleanup MODE  web mutate: always (standard/lab default), on-failure, or never (yolo)
+  --max-probes N  web discover: the most probe requests spent (default 60)
+  --no-probes  web discover: header checks only, no reflection/redirect/OPTIONS probes
+  --no-robots  web crawl: ignore robots.txt (rarely right; it is how scanners get blocked)
+  --max-body N  web get: the largest body kept in bytes (default 2000000)
+  --capture-hashes  kerberos asrep: keep the AS-REP blob when one comes back (requires --vault)
+  --vault FILE  kerberos asrep: the encrypted container a capture is sealed into
+  --engagement NAME  kerberos asrep: the engagement name written into the vault manifest
+  --kdc HOST[:88]  kerberos asrep: the domain controller's address (an IP, not a name)
+  --realm REALM  kerberos asrep: the Kerberos realm (CORP.LOCAL)
+  --ldap HOST[:389]  kerberos directory: the directory server
+  --base DN  kerberos directory: the search base (dc=corp,dc=local)
+  --domain NAME  kerberos adcs: the AD domain, whose template path is derived (corp.local)
+  --users a,b  kerberos asrep: the principals to ask about
+  --user-file FILE  kerberos asrep: one principal per line (`#` comments) instead of --users
+  --from NODE  graph: a node id from the report (host:10.0.0.5); needs --to
+  --to KIND  graph: tier0, ot, data, remote or management (default tier0)
+  --bind IP  oob listen: the address to bind (default 127.0.0.1; anything else needs the flag below)
+  --allow-non-loopback  oob listen: bind an address the network can reach
+  --dns-port N  oob listen: also listen for DNS callbacks (NXDOMAIN answers)
+  --seconds N  oob listen: how long to listen (default 30, at most 3600)
+  --token T  oob listen: use a fixed token instead of a generated one (8-64 letters or digits)
+  --max-hits N  oob listen: stop growing the report after N callbacks (default 50)
+  --protocol ldap|smb  auth-check: how to authenticate (default ldap); smb is an NTLMv2 session setup
+  --user USER  auth-check: the account to try (DOMAIN\\user is accepted)
+  --creds FILE  auth-check: read user:password lines from FILE instead of --user
+  --password-env VAR  auth-check: the variable holding the password (default NETWORK_SCOPE_PASSWORD)
+  --lockout-threshold N  auth-check: failed attempts that lock an account (0 = lockout disabled);
+                  without it the check is refused, because spraying blind is how domains lock out
+  --lockout-window MIN  auth-check: the window the threshold is counted over, when known
+  --attempts N  auth-check: attempts allowed per account (default 1; still capped one below the threshold)
+  --spray  auth-check: try every credential in --creds, stopping at the first success
+  --spray-all  auth-check: keep going after a success (each account still capped by the plan)
+  --passphrase-env VAR  vault: the variable holding the passphrase (default NETWORK_SCOPE_PASSPHRASE);
+                  never on the command line, so it stays out of shell history and the process list
+  --read holding|input|coils|discrete  ot-read: which Modbus table to read (default holding)
+  --start N       ot-read: first register or coil address (default 0)
+  --count N       ot-read: how many items (default 8 registers or 16 coils; the protocol caps it)
   --melsec-port PORT  With --ot: MELSEC MC protocol CPU model read on this TCP port (in --ports; never a default)
   --dnp3-address N [--dnp3-master M]  With --ot: DNP3 read of class 0 from outstation N on tcp/20000 (in --ports);
                   never a broadcast or reserved address
@@ -179,6 +311,19 @@ Scan options:
   --yes-public    Allow public (non-private) addresses; without it scan/monitor/trace ask on a
                   terminal and otherwise refuse with exit status 2
   --allow-out-of-scope  Allow addresses outside the declared scope (covers public ones too)
+  --policy strict|standard|lab|yolo  What a run may do (default standard: observe and elicit). strict
+                  forces Safe Mode; lab and yolo allow mutation. Nothing is silently dropped: a
+                  refused technique is reported with the flag that would enable it
+  --profile fast|audit|sneaky|ctf|ot-safe  Timing and safety posture: fast lifts Safe Mode; audit keeps it
+                  with a 100 packets/s cap; sneaky sends one probe per host at a time with no
+                  retries; ctf is maximum rate for a lab you own; ot-safe forces Safe Mode and adds --ot
+  --max-hazard HAZARD  Set the ceiling regardless of --policy: observe, elicit, traverse, mutate or
+                  ot-read (ot-read is read-only and ranks with observe)
+  --only ID[,ID...]  Run only these techniques (see `policy list` for the ids)
+  --skip ID[,ID...]  Never run these techniques; a technique in both --only and --skip is refused
+  --credentials / --no-credentials  Allow or forbid authenticated read-only checks (preset default)
+  --oob / --no-oob  Allow or forbid the out-of-band listener (off unless the preset or this flag says so)
+  --cleanup always|on-failure|never  Clean-up policy for a mutating action (default always)
   --quiet         No progress messages on stderr (errors still print); any command
   --fail-on-findings  findings/diff only: exit 3 when a finding (diff: a new one) is at or
                   above --min-severity (default info); otherwise the exit status is unchanged

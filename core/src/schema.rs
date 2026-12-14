@@ -68,6 +68,21 @@ pub const KINDS: &[&str] = &[
     "fingerprint-draft",
     "replay-check",
     "scan-event",
+    "attack-graph",
+    "attack-graph-growth",
+    "attack-surface",
+    "backtest",
+    "host-telemetry",
+    "kerberos-adcs",
+    "kerberos-asrep",
+    "kerberos-directory",
+    "module-run",
+    "ot-program-diff",
+    "rulepack",
+    "web-crawl",
+    "web-discovery",
+    "vault-rotation",
+    "web-mutate",
 ];
 
 /// The `schema` value of a kind at the current version.
@@ -425,6 +440,51 @@ mod tests {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    /// Every literal envelope kind a command prints must be in [`KINDS`], or the schema files are
+    /// incomplete for a document the program actually emits. This walks the source rather than
+    /// trusting the list to be kept in step by hand.
+    #[test]
+    fn every_literal_envelope_kind_is_registered() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let pattern =
+            regex::Regex::new(r#"schema::(?:object|list|line)\(\s*"([a-z0-9-]+)""#).unwrap();
+        let mut found = std::collections::BTreeSet::new();
+        for dir in [root.join("src"), root.join("core").join("src")] {
+            collect_kinds(&dir, &pattern, &mut found);
+        }
+        assert!(!found.is_empty(), "the scan found no envelope kinds at all");
+        let registered: std::collections::BTreeSet<String> =
+            KINDS.iter().map(|k| (*k).to_string()).collect();
+        let missing: Vec<&String> = found.iter().filter(|k| !registered.contains(*k)).collect();
+        assert!(
+            missing.is_empty(),
+            "these envelopes are printed but not registered in KINDS: {missing:?}"
+        );
+    }
+
+    fn collect_kinds(
+        dir: &Path,
+        pattern: &regex::Regex,
+        found: &mut std::collections::BTreeSet<String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_kinds(&path, pattern, found);
+            } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for capture in pattern.captures_iter(&text) {
+                    found.insert(capture[1].to_string());
                 }
             }
         }

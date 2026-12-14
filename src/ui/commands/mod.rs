@@ -3,22 +3,33 @@
 //! The commands, one file per command or small family of related commands. `ui::run` looks the
 //! command word up in [`COMMANDS`] and calls its handler; see the module docs of `ui` for how to
 //! add one.
+mod authcheck;
+mod backtest;
 mod baseline;
 mod changes;
 mod completions;
 mod devices;
 mod diff;
+mod emit;
 mod export;
 mod feeds;
 mod findings;
 mod fingerprints;
+mod graph;
+mod host;
 mod inventory;
+mod kerberos;
 mod listen;
 mod mcp;
+mod module;
 mod monitor;
+mod oob;
 mod ot;
+mod otread;
+mod policy;
 mod probes;
 mod research;
+mod route;
 pub(in crate::ui) mod scan;
 mod scripts;
 mod search;
@@ -28,6 +39,8 @@ mod service;
 mod service_scm;
 mod trace;
 mod update;
+mod vault;
+mod web;
 mod wol;
 
 use super::Ctx;
@@ -60,10 +73,23 @@ pub(super) const COMMANDS: &[(&str, Handler)] = &[
     ("ot-listen", ot::listen),
     ("ot-learn", ot::learn),
     ("ot-assets", ot::assets),
+    ("ot-read", otread::run),
+    ("vault", vault::run),
+    ("route", route::run),
+    ("auth-check", authcheck::run),
+    ("oob", oob::run),
+    ("graph", graph::run),
+    ("module", module::run),
+    ("backtest", backtest::run),
+    ("host", host::run),
+    ("kerberos", kerberos::run),
+    ("web", web::run),
     ("devices", devices::devices),
     ("topology", devices::topology),
     ("trace", trace::run),
+    ("emit", emit::run),
     ("probes", probes::run),
+    ("policy", policy::run),
     ("fingerprints", fingerprints::run),
     ("research", research::run),
     ("segmentation", segmentation::run),

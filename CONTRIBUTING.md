@@ -154,6 +154,10 @@ Network Scope is used on industrial networks. Every change that sends traffic mu
 
 By contributing you agree that your contributions are licensed under the [MIT license](LICENSE.txt).
 
+You also grant the project the right to relicense your contribution under any OSI-approved licence that the project adopts later. The project is MIT today and stays MIT; this sentence only keeps a future licence change possible without having to contact every past contributor. It applies to contributions made after it was added, which is why it is here now rather than after the contributor base grew.
+
+The name, the logo and the badges are covered separately by the [trademark policy](TRADEMARK.md); the MIT licence grants no rights to them.
+
 Every source file (`.rs`, `.py`, `.sh`, `.ps1`, `.iss`) starts with an SPDX copyright and license header, after a shebang if there is one. `python -I scripts/spdx_headers.py --fix` adds it to new files; CI fails without it. Code taken from another project keeps its own copyright holder and license next to ours (see `EXTRA` in that script).
 
 ### Developer Certificate of Origin

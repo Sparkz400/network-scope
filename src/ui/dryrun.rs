@@ -15,7 +15,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Commands that accept `--dry-run`: the ones that can send something.
-pub(super) const COMMANDS: [&str; 5] = ["scan", "monitor", "trace", "dcp", "wol"];
+pub(super) const COMMANDS: [&str; 7] =
+    ["scan", "monitor", "trace", "dcp", "wol", "ot-read", "vault"];
 
 pub(super) fn requested(opts: &BTreeMap<String, String>) -> bool {
     opts.contains_key("dry-run")
@@ -90,12 +91,20 @@ pub(super) fn scan_plan(
             "safe_mode": s.safe,
             "hosts": targets.count(),
             "scope": verdict_json,
+            "route": s.route,
             "groups": groups,
             "per_cycle": extras,
         });
         return output(&crate::schema::object("dry-run", &doc)?, opts);
     }
     let mut text = plan::format_scan(&groups, s);
+    if !s.route.is_empty() {
+        // Say it before a packet leaves: every TCP connection will go through this chain.
+        text.push_str(&format!(
+            "\nroute: every TCP connection goes through {}",
+            s.route
+        ));
+    }
     if let Some(extra) = extras {
         let when = if command == "monitor" {
             "per monitor cycle"
