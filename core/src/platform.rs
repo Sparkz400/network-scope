@@ -839,7 +839,9 @@ mod win {
             return (None, false);
         };
         if !arp_link(v4) {
-            return (mac(ip).map(|mac| Neighbor { mac, fresh: true }), false);
+            // SendARP is not a socket write; the wrapper's decision has already been made.
+            let allowed = crate::authority::Allowed::explicit(crate::policy::Technique::ArpLookup);
+            return (neighbor(ip, allowed), false);
         }
         match send_arp(v4) {
             Ok(mac) => (Some(Neighbor { mac, fresh: true }), false),
@@ -863,7 +865,7 @@ mod unix {
 
     /// ICMP echo over an unprivileged datagram ICMP socket when the OS allows it
     /// (Linux ping_group_range, macOS), otherwise over a raw socket (needs root).
-    pub fn echo(ip: IpAddr, timeout: u32) -> Echo {
+    pub fn echo(ip: IpAddr, timeout: u32, allowed: crate::authority::Allowed) -> Echo {
         let (domain, protocol, request) = match ip {
             IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4, 8u8),
             IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6, 128u8),
@@ -887,7 +889,12 @@ mod unix {
         let packet = icmp_request(request, id, seq, ip.is_ipv4());
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout.max(1)));
         let started = Instant::now();
-        if let Err(e) = socket.send_to(&packet, &SockAddr::from(SocketAddr::new(ip, 0))) {
+        if let Err(e) = crate::wire::socket_send_to(
+            &socket,
+            &packet,
+            &SockAddr::from(SocketAddr::new(ip, 0)),
+            allowed,
+        ) {
             return Echo {
                 error: Some(format!("ICMP send failed: {e}")),
                 ..Default::default()
@@ -1210,7 +1217,7 @@ pub fn neighbor_outcome(
 }
 
 #[cfg(not(windows))]
-fn neighbor_unix(ip: IpAddr) -> Option<Neighbor> {
+fn neighbor_unix(ip: IpAddr, allowed: crate::authority::Allowed) -> Option<Neighbor> {
     use std::process::Command;
     // Only on-link targets have a neighbor entry; never poke routed addresses.
     // Without a readable routing table (macOS) the target is assumed on-link.
@@ -1263,7 +1270,7 @@ fn neighbor_unix(ip: IpAddr) -> Option<Neighbor> {
         // Absent: trigger resolution with one harmless datagram, wait once, look again.
         let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         if let Ok(socket) = std::net::UdpSocket::bind(bind) {
-            let _ = socket.send_to(&[0], (ip, 9));
+            let _ = crate::wire::udp_send_to(&socket, &[0], (ip, 9), allowed);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
         if use_proc {
@@ -1275,7 +1282,13 @@ fn neighbor_unix(ip: IpAddr) -> Option<Neighbor> {
 }
 
 #[cfg(not(windows))]
-fn hop_unix(ip: IpAddr, ttl: u8, timeout: u32, id: u16) -> Result<HopReply, String> {
+fn hop_unix(
+    ip: IpAddr,
+    ttl: u8,
+    timeout: u32,
+    id: u16,
+    allowed: crate::authority::Allowed,
+) -> Result<HopReply, String> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     use std::{
         mem::MaybeUninit,
@@ -1293,12 +1306,13 @@ fn hop_unix(ip: IpAddr, ttl: u8, timeout: u32, id: u16) -> Result<HopReply, Stri
     let seq = u16::from(ttl);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(u64::from(timeout.max(1)));
-    socket
-        .send_to(
-            &icmp_request(8, id, seq, true),
-            &SockAddr::from(SocketAddr::new(ip, 0)),
-        )
-        .map_err(|e| e.to_string())?;
+    crate::wire::socket_send_to(
+        &socket,
+        &icmp_request(8, id, seq, true),
+        &SockAddr::from(SocketAddr::new(ip, 0)),
+        allowed,
+    )
+    .map_err(|e| e.to_string())?;
     let mut buffer = [MaybeUninit::<u8>::uninit(); 1500];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1402,7 +1416,13 @@ pub fn parse_hop6_reply(
 }
 
 #[cfg(not(windows))]
-fn hop6_unix(dest: std::net::Ipv6Addr, ttl: u8, timeout: u32, id: u16) -> Result<HopReply, String> {
+fn hop6_unix(
+    dest: std::net::Ipv6Addr,
+    ttl: u8,
+    timeout: u32,
+    id: u16,
+    allowed: crate::authority::Allowed,
+) -> Result<HopReply, String> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     use std::{
         mem::MaybeUninit,
@@ -1417,12 +1437,13 @@ fn hop6_unix(dest: std::net::Ipv6Addr, ttl: u8, timeout: u32, id: u16) -> Result
     let seq = u16::from(ttl);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(u64::from(timeout.max(1)));
-    socket
-        .send_to(
-            &icmp_request(128, id, seq, false),
-            &SockAddr::from(SocketAddr::new(IpAddr::V6(dest), 0)),
-        )
-        .map_err(|e| e.to_string())?;
+    crate::wire::socket_send_to(
+        &socket,
+        &icmp_request(128, id, seq, false),
+        &SockAddr::from(SocketAddr::new(IpAddr::V6(dest), 0)),
+        allowed,
+    )
+    .map_err(|e| e.to_string())?;
     let mut buffer = [MaybeUninit::<u8>::uninit(); 1500];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1490,7 +1511,12 @@ pub fn parse_udp_hop_reply(
 
 /// One UDP traceroute probe: a datagram with the given TTL to `UDP_TRACE_BASE + ttl`,
 /// answered by ICMP read from a raw socket (administrator/root on every OS).
-pub fn udp_hop(dest: std::net::Ipv4Addr, ttl: u8, timeout: u32) -> Result<HopReply, String> {
+pub fn udp_hop(
+    dest: std::net::Ipv4Addr,
+    ttl: u8,
+    timeout: u32,
+    allowed: crate::authority::Allowed,
+) -> Result<HopReply, String> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     use std::{
         mem::MaybeUninit,
@@ -1509,7 +1535,7 @@ pub fn udp_hop(dest: std::net::Ipv4Addr, ttl: u8, timeout: u32) -> Result<HopRep
     udp.set_ttl(u32::from(ttl)).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(u64::from(timeout.max(1)));
-    udp.send(&[0u8; 12]).map_err(|e| e.to_string())?;
+    crate::wire::udp_send_allowed(&udp, &[0u8; 12], allowed).map_err(|e| e.to_string())?;
     let mut buffer = [MaybeUninit::<u8>::uninit(); 1500];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1536,11 +1562,17 @@ pub fn udp_hop(dest: std::net::Ipv4Addr, ttl: u8, timeout: u32) -> Result<HopRep
 
 /// One traceroute probe with the given TTL (hop limit for IPv6). `id` identifies the
 /// trace (one value per `trace::trace` call), the TTL is used as the sequence number.
-pub fn hop(ip: IpAddr, ttl: u8, timeout: u32, id: u16) -> Result<HopReply, String> {
+pub fn hop(
+    ip: IpAddr,
+    ttl: u8,
+    timeout: u32,
+    id: u16,
+    allowed: crate::authority::Allowed,
+) -> Result<HopReply, String> {
     #[cfg(windows)]
     {
-        // IcmpSendEcho matches replies itself; the identifier is unused here.
-        let _ = id;
+        // IcmpSendEcho matches replies itself; the identifier and the token are unused here.
+        let _ = (id, allowed);
         match ip {
             IpAddr::V4(v4) => win::hop(v4, ttl, timeout),
             IpAddr::V6(v6) => win::hop6(v6, ttl, timeout),
@@ -1549,20 +1581,21 @@ pub fn hop(ip: IpAddr, ttl: u8, timeout: u32, id: u16) -> Result<HopReply, Strin
     #[cfg(not(windows))]
     {
         match ip {
-            IpAddr::V4(_) => hop_unix(ip, ttl, timeout, id),
-            IpAddr::V6(v6) => hop6_unix(v6, ttl, timeout, id),
+            IpAddr::V4(_) => hop_unix(ip, ttl, timeout, id, allowed),
+            IpAddr::V6(v6) => hop6_unix(v6, ttl, timeout, id, allowed),
         }
     }
 }
 
-pub fn echo(ip: IpAddr, timeout: u32) -> Echo {
+pub fn echo(ip: IpAddr, timeout: u32, allowed: crate::authority::Allowed) -> Echo {
     #[cfg(windows)]
     {
+        let _ = allowed;
         win::echo(ip, timeout)
     }
     #[cfg(not(windows))]
     {
-        unix::echo(ip, timeout)
+        unix::echo(ip, timeout, allowed)
     }
 }
 /// One ICMPv6 echo to a multicast group on the interface with this index (Windows ICMP API; the
@@ -1572,23 +1605,26 @@ pub fn multicast_echo6(
     group: std::net::Ipv6Addr,
     scope: u32,
     timeout: u32,
+    allowed: crate::authority::Allowed,
 ) -> Result<Vec<std::net::Ipv6Addr>, String> {
+    let _ = allowed;
     win::multicast_echo6(group, scope, timeout)
 }
 /// Neighbor lookup with liveness evidence (see [`Neighbor::fresh`]).
-pub fn neighbor(ip: IpAddr) -> Option<Neighbor> {
+pub fn neighbor(ip: IpAddr, allowed: crate::authority::Allowed) -> Option<Neighbor> {
     #[cfg(windows)]
     {
-        // SendARP is treated as a live resolution, as before.
+        // SendARP is treated as a live resolution, as before; it is not a socket write.
+        let _ = allowed;
         win::mac(ip).map(|mac| Neighbor { mac, fresh: true })
     }
     #[cfg(not(windows))]
     {
-        neighbor_unix(ip)
+        neighbor_unix(ip, allowed)
     }
 }
-pub fn mac(ip: IpAddr) -> Option<String> {
-    neighbor(ip).map(|n| n.mac)
+pub fn mac(ip: IpAddr, allowed: crate::authority::Allowed) -> Option<String> {
+    neighbor(ip, allowed).map(|n| n.mac)
 }
 
 /// The OS interface index that owns the IPv4 address `ip` (Windows `GetIpAddrTable`); `None`
@@ -1678,8 +1714,10 @@ pub fn neighbor6(
     ip: std::net::Ipv6Addr,
     link: &crate::ipv6::Link,
     table: &crate::ipv6::NeighborTable,
+    allowed: crate::authority::Allowed,
 ) -> Option<String> {
     if cfg!(windows) {
+        let _ = allowed;
         return crate::ipv6::cached_mac(ip, link).or_else(|| resolve6(ip, link.index));
     }
     // shortcut: an address that is not in the table costs a read before and one after the
@@ -1702,7 +1740,12 @@ pub fn neighbor6(
         0
     };
     if let Ok(socket) = std::net::UdpSocket::bind("[::]:0") {
-        let _ = socket.send_to(&[0], std::net::SocketAddrV6::new(ip, 9, 0, scope));
+        let _ = crate::wire::udp_send_to(
+            &socket,
+            &[0],
+            std::net::SocketAddrV6::new(ip, 9, 0, scope).into(),
+            allowed,
+        );
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
     look()
@@ -1732,16 +1775,17 @@ pub fn parse_guid(name: &str) -> Option<[u8; 16]> {
 /// [`neighbor`], plus whether the address is known to be unused: `true` only when it is on a
 /// directly attached Ethernet or Wi-Fi subnet and did not answer the OS's ARP request, so no
 /// packet can reach it. Windows only.
-pub fn neighbor_probe(ip: IpAddr) -> (Option<Neighbor>, bool) {
+pub fn neighbor_probe(ip: IpAddr, allowed: crate::authority::Allowed) -> (Option<Neighbor>, bool) {
     #[cfg(windows)]
     {
+        let _ = allowed;
         win::neighbor_probe(ip)
     }
     #[cfg(not(windows))]
     {
         // shortcut: never "silent" off Windows (the poke and /proc/net/arp timing is untested on
         // a real LAN); add the incomplete/FAILED entry state when it can be tried there.
-        (neighbor(ip), false)
+        (neighbor(ip, allowed), false)
     }
 }
 /// Whether [`neighbor_probe`] can ever report an unused address on this platform.
@@ -2248,7 +2292,8 @@ mod tests {
     fn udp_hop_without_privileges_is_a_clear_error() {
         // Unprivileged: no raw socket, a clear error and nothing sent. Privileged: a
         // loopback answer or a timeout, never a panic.
-        match udp_hop(std::net::Ipv4Addr::LOCALHOST, 1, 300) {
+        let allowed = crate::authority::Allowed::for_test(crate::policy::Technique::Traceroute);
+        match udp_hop(std::net::Ipv4Addr::LOCALHOST, 1, 300, allowed) {
             Err(e) => assert!(e.contains("raw ICMP socket"), "{e}"),
             Ok(r) => assert!(r.ip.is_none() || r.reached, "{r:?}"),
         }
@@ -2257,7 +2302,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_ipv6_hop_limit_trace() {
-        let r = hop("::1".parse().unwrap(), 1, 1000, 1).unwrap();
+        let r = hop(
+            "::1".parse().unwrap(),
+            1,
+            1000,
+            1,
+            crate::authority::Allowed::for_test(crate::policy::Technique::Traceroute),
+        )
+        .unwrap();
         assert!(r.reached, "{r:?}");
         assert_eq!(r.ip, Some("::1".parse().unwrap()));
     }

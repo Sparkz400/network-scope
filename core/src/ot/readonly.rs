@@ -17,7 +17,7 @@
 //!
 //! | Protocol | Allowed |
 //! | --- | --- |
-//! | Modbus/TCP | function 0x2B with MEI type 0x0E (Read Device Identification) |
+//! | Modbus/TCP | function 0x2B with MEI type 0x0E (Read Device Identification); 0x01 Read Coils, 0x02 Read Discrete Inputs, 0x03 Read Holding Registers, 0x04 Read Input Registers (a bounded address window) |
 //! | S7comm | COTP connection request, Setup communication (job function 0xF0), Userdata CPU functions / Read SZL (0x44, 0x01) for SZL 0x0011 and 0x001C |
 //! | EtherNet/IP | encapsulation command 0x0063 (List Identity) |
 //! | BACnet/IP | unicast Who-Is (BVLC 0x0A, unconfirmed request, service 8) |
@@ -111,6 +111,7 @@
 //! ```
 mod more;
 mod tcp_more;
+use crate::authority::{Class, Permit};
 use crate::sendlog::{PacketKind, SentLog};
 pub use more::{
     FinsCommand, FinsRequest, FoxMessage, FoxRequest, KnxRequest, KnxService, MqttPacket,
@@ -128,7 +129,7 @@ pub use tcp_more::{
     McRequest, crc as dnp3_crc,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, ReadBuf},
     net::{TcpStream, ToSocketAddrs, UdpSocket},
 };
 
@@ -174,8 +175,12 @@ impl OtStream {
         self.1 = Some(log);
         self
     }
-    /// Sends one request with a single `write_all`.
-    pub async fn send<R: ReadOnlyRequest>(&mut self, request: &R) -> io::Result<()> {
+    /// Sends one request with a single permitted write.
+    pub async fn send<C, R>(&mut self, request: &R, permit: &Permit<'_, C>) -> io::Result<()>
+    where
+        C: Class,
+        R: ReadOnlyRequest,
+    {
         let bytes = request.encode();
         if let Some(log) = &self.1 {
             let label = request.info().label();
@@ -184,7 +189,7 @@ impl OtStream {
                 log.capture(peer, false, true, &bytes, &label);
             }
         }
-        self.0.write_all(&bytes).await
+        crate::wire::write_all(&mut self.0, &bytes, permit).await
     }
 }
 
@@ -227,14 +232,18 @@ impl OtUdp {
         self.1 = Some(log);
         self
     }
-    pub async fn send<R: ReadOnlyRequest>(&self, request: &R) -> io::Result<usize> {
+    pub async fn send<C, R>(&self, request: &R, permit: &Permit<'_, C>) -> io::Result<usize>
+    where
+        C: Class,
+        R: ReadOnlyRequest,
+    {
         let bytes = request.encode();
         if let Some(log) = &self.1 {
             let label = request.info().label();
             log.record(PacketKind::OtRequest, label.as_str());
             log.capture(self.2, true, true, &bytes, &label);
         }
-        self.0.send(&bytes).await
+        crate::wire::udp_send_async(&self.0, &bytes, permit).await
     }
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.recv(buf).await?;
@@ -252,36 +261,85 @@ impl OtUdp {
 // ---------------------------------------------------------------------------------------------
 // Modbus/TCP
 
-/// The Modbus function codes the scanner may send. Read Device Identification is function
-/// 0x2B with MEI type 0x0E; other MEI types of function 0x2B (for example 0x0D, CANopen
-/// transport) are not allowed.
+/// The Modbus function codes the scanner may send. The four data reads (coils, discrete inputs,
+/// holding registers, input registers) are read-only by definition and take an address window;
+/// Read Device Identification is function 0x2B with MEI type 0x0E. Other MEI types of function
+/// 0x2B (for example 0x0D, CANopen transport) are not allowed. Every write and every diagnostic
+/// function is absent, which is what makes it impossible to build one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModbusFunction {
+    /// Function 0x01: read the on/off state of coils.
+    ReadCoils,
+    /// Function 0x02: read the on/off state of discrete inputs.
+    ReadDiscreteInputs,
+    /// Function 0x03: read holding registers.
+    ReadHoldingRegisters,
+    /// Function 0x04: read input registers.
+    ReadInputRegisters,
+    /// Function 0x2B, MEI 0x0E: read the device identification objects.
     ReadDeviceIdentification,
 }
 
 impl ModbusFunction {
-    pub const ALLOWED: [Self; 1] = [Self::ReadDeviceIdentification];
-    const fn name(self) -> &'static str {
+    pub const ALLOWED: [Self; 5] = [
+        Self::ReadCoils,
+        Self::ReadDiscreteInputs,
+        Self::ReadHoldingRegisters,
+        Self::ReadInputRegisters,
+        Self::ReadDeviceIdentification,
+    ];
+    pub const fn name(self) -> &'static str {
         match self {
+            Self::ReadCoils => "Read Coils",
+            Self::ReadDiscreteInputs => "Read Discrete Inputs",
+            Self::ReadHoldingRegisters => "Read Holding Registers",
+            Self::ReadInputRegisters => "Read Input Registers",
             Self::ReadDeviceIdentification => "Read Device Identification",
         }
     }
-    const fn function_code(self) -> u8 {
+    pub const fn function_code(self) -> u8 {
         match self {
+            Self::ReadCoils => 0x01,
+            Self::ReadDiscreteInputs => 0x02,
+            Self::ReadHoldingRegisters => 0x03,
+            Self::ReadInputRegisters => 0x04,
             Self::ReadDeviceIdentification => 0x2b,
         }
     }
     const fn mei_type(self) -> u8 {
         match self {
             Self::ReadDeviceIdentification => 0x0e,
+            // The data reads have no MEI byte; 0 is what the caller passes and what the frame
+            // decoder reads from the address field, which is accepted for every value.
+            Self::ReadCoils
+            | Self::ReadDiscreteInputs
+            | Self::ReadHoldingRegisters
+            | Self::ReadInputRegisters => 0,
+        }
+    }
+    /// True for the address-window reads, false for the identification read.
+    pub const fn is_address_read(self) -> bool {
+        !matches!(self, Self::ReadDeviceIdentification)
+    }
+    /// The largest quantity the protocol allows in one request (Modbus application protocol
+    /// V1.1b3: 2000 bits or 125 registers).
+    pub const fn max_count(self) -> u16 {
+        match self {
+            Self::ReadCoils | Self::ReadDiscreteInputs => 2000,
+            Self::ReadHoldingRegisters | Self::ReadInputRegisters => 125,
+            Self::ReadDeviceIdentification => 1,
         }
     }
     /// The allow-listed function for a function code and MEI type byte, if any. Everything else
-    /// (every write, diagnostic and program function) is `None`.
+    /// (every write, diagnostic and program function) is `None`. The data reads ignore the MEI
+    /// byte because their byte 8 is the high byte of the start address.
     pub const fn from_wire(function_code: u8, mei_type: u8) -> Option<Self> {
-        match (function_code, mei_type) {
-            (0x2b, 0x0e) => Some(Self::ReadDeviceIdentification),
+        match function_code {
+            0x01 => Some(Self::ReadCoils),
+            0x02 => Some(Self::ReadDiscreteInputs),
+            0x03 => Some(Self::ReadHoldingRegisters),
+            0x04 => Some(Self::ReadInputRegisters),
+            0x2b if mei_type == 0x0e => Some(Self::ReadDeviceIdentification),
             _ => None,
         }
     }
@@ -295,23 +353,95 @@ impl ModbusFunction {
     }
 }
 
+/// The address window of a data read: starting register or coil and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModbusRead {
+    pub start: u16,
+    pub count: u16,
+}
+
 /// One Modbus/TCP request of an allow-listed function. Transaction ID `NS`, the unit ID is
-/// the caller's.
+/// the caller's. The address window is part of the request, so a read is a value, not a
+/// parameter someone can change at the last moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModbusRequest {
     unit: u8,
     function: ModbusFunction,
+    read: ModbusRead,
 }
 
 impl ModbusRequest {
+    /// The identification read (or any allow-listed function at its default window: address 0,
+    /// one item). A data read usually wants [`ModbusRequest::read`], which validates the window.
     pub const fn new(unit: u8, function: ModbusFunction) -> Self {
-        Self { unit, function }
+        Self {
+            unit,
+            function,
+            read: ModbusRead { start: 0, count: 1 },
+        }
+    }
+    /// A data read of `count` items starting at `start`.
+    ///
+    /// Refused, not clamped: a count of zero, a count above the protocol maximum for the
+    /// function, or a window that runs past address 65535 is an error the caller must fix.
+    pub fn read(
+        unit: u8,
+        function: ModbusFunction,
+        start: u16,
+        count: u16,
+    ) -> Result<Self, String> {
+        if !function.is_address_read() {
+            return Err(format!(
+                "{} is not an address read; use ModbusRequest::new",
+                function.name()
+            ));
+        }
+        if count == 0 || count > function.max_count() {
+            return Err(format!(
+                "{}: count must be 1..={} (got {count})",
+                function.name(),
+                function.max_count()
+            ));
+        }
+        let last = u32::from(start) + u32::from(count) - 1;
+        if last > u32::from(u16::MAX) {
+            return Err(format!(
+                "{}: {count} items from {start} runs past address 65535",
+                function.name()
+            ));
+        }
+        Ok(Self {
+            unit,
+            function,
+            read: ModbusRead { start, count },
+        })
+    }
+    pub const fn unit(&self) -> u8 {
+        self.unit
+    }
+    pub const fn function(&self) -> ModbusFunction {
+        self.function
+    }
+    pub const fn read_plan(&self) -> ModbusRead {
+        self.read
     }
 }
 
 impl sealed::Sealed for ModbusRequest {}
 impl ReadOnlyRequest for ModbusRequest {
     fn info(&self) -> RequestInfo {
+        if self.function.is_address_read() {
+            return RequestInfo {
+                protocol: "Modbus/TCP",
+                service: format!(
+                    "function {:#04X} ({}) start {} count {}",
+                    self.function.function_code(),
+                    self.function.name(),
+                    self.read.start,
+                    self.read.count
+                ),
+            };
+        }
         RequestInfo {
             protocol: "Modbus/TCP",
             service: format!(
@@ -323,6 +453,26 @@ impl ReadOnlyRequest for ModbusRequest {
         }
     }
     fn encode(&self) -> Vec<u8> {
+        if self.function.is_address_read() {
+            // MBAP: transaction "NS", protocol 0, length 6, unit; PDU: function, start (2),
+            // count (2). Read-only by function code: there is no write in this enum.
+            let start = self.read.start.to_be_bytes();
+            let count = self.read.count.to_be_bytes();
+            return vec![
+                0x4e,
+                0x53,
+                0,
+                0,
+                0,
+                6,
+                self.unit,
+                self.function.function_code(),
+                start[0],
+                start[1],
+                count[0],
+                count[1],
+            ];
+        }
         // MBAP: transaction "NS", protocol 0, length 5, unit; PDU: function, MEI type,
         // read device ID code 1 (basic), object ID 0.
         vec![
@@ -1002,7 +1152,12 @@ pub fn catalog() -> Vec<CatalogEntry> {
         })
     };
     for f in ModbusFunction::ALLOWED {
-        add(ModbusRequest::new(1, f).info(), 502, true);
+        let request = if f.is_address_read() {
+            ModbusRequest::read(1, f, 0, 1).expect("the default window is valid")
+        } else {
+            ModbusRequest::new(1, f)
+        };
+        add(request.info(), 502, true);
     }
     if let Some(cr) = S7Request::connection_request(0, 2) {
         add(cr.info(), 102, true);
@@ -1167,12 +1322,22 @@ impl<'a> DcpFrameTx<'a> {
         self.1 = Some(log);
         self
     }
-    /// Sends one request as a single frame.
-    pub fn send(&mut self, request: &DcpRequest) -> Result<(), String> {
+    /// Sends one request as a single frame. A [`Permit`] of the `OtRead` class is required
+    /// (PLAN.md W2): the frame is a read-only DCP Identify, and the type says so.
+    pub fn send(
+        &mut self,
+        request: &DcpRequest,
+        permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+    ) -> Result<(), String> {
+        debug_assert_eq!(
+            permit.technique(),
+            crate::policy::Technique::DcpIdentify,
+            "a DCP permit authorises the dcp-identify technique"
+        );
         if let Some(log) = &self.1 {
             log.record(PacketKind::DcpIdentify, request.info().label());
         }
-        self.0.send(&request.encode())
+        self.0.send(&request.encode(), permit)
     }
 }
 
@@ -1195,6 +1360,8 @@ mod tests {
             );
         };
         has("Modbus/TCP: function 0x2B, MEI type 0x0E", 502);
+        has("Modbus/TCP: function 0x03 (Read Holding Registers)", 502);
+        has("Modbus/TCP: function 0x01 (Read Coils)", 502);
         has("S7comm: COTP connection request (PDU type 0xE0)", 102);
         has("S7comm: Setup communication (job function 0xF0)", 102);
         has("S7comm: Read SZL 0x0011", 102);
@@ -1227,7 +1394,7 @@ mod tests {
         );
         has("MELSEC MC 3E: Read CPU Model Name (command 0x0101", 0);
         has("DNP3: Read class 0 data (function 0x01", 20000);
-        assert_eq!(labels.len(), 21, "{labels:?}");
+        assert_eq!(labels.len(), 25, "{labels:?}");
         // BACnet, FINS/UDP and KNX are UDP; the FINS/TCP, MC and DNP3 requests are TCP.
         assert!(labels.iter().all(|(l, p, tcp)| *tcp
             == (!matches!(*p, 47808 | 3671) && !l.contains("FINS/UDP"))));
@@ -1254,11 +1421,12 @@ mod tests {
         });
         let log = Arc::new(SentLog::new());
         let mut stream = OtStream::connect(addr).await.unwrap().with_log(log.clone());
+        let permit = crate::ot::test_permit();
         stream
-            .send(&ModbusRequest::new(
-                1,
-                ModbusFunction::ReadDeviceIdentification,
-            ))
+            .send(
+                &ModbusRequest::new(1, ModbusFunction::ReadDeviceIdentification),
+                &permit,
+            )
             .await
             .unwrap();
         let entries = log.snapshot();
@@ -1390,49 +1558,117 @@ mod tests {
 
     #[test]
     fn modbus_constructor_accepts_exactly_the_allow_list() {
-        let mut accepted = vec![];
-        for function in 0..=255u8 {
-            for mei in 0..=255u8 {
-                if let Some(f) = ModbusFunction::from_wire(function, mei) {
-                    accepted.push((function, mei, f));
-                }
-            }
-        }
-        // Only function 0x2B with MEI type 0x0E; 0x2B/0x0D (CANopen) and all writes are out.
+        // One function code per allow-list entry; the data reads ignore the MEI byte.
+        assert_eq!(
+            ModbusFunction::ALLOWED.map(ModbusFunction::function_code),
+            [0x01, 0x02, 0x03, 0x04, 0x2b]
+        );
+        let accepted: Vec<ModbusFunction> = (0..=255u8)
+            .filter_map(|f| ModbusFunction::from_wire(f, 0))
+            .collect();
         assert_eq!(
             accepted,
-            vec![(0x2b, 0x0e, ModbusFunction::ReadDeviceIdentification)]
+            vec![
+                ModbusFunction::ReadCoils,
+                ModbusFunction::ReadDiscreteInputs,
+                ModbusFunction::ReadHoldingRegisters,
+                ModbusFunction::ReadInputRegisters,
+            ],
+            "with MEI 0, only the four address reads are accepted"
         );
-        assert_eq!(accepted.len(), ModbusFunction::ALLOWED.len());
-        for f in ModbusFunction::ALLOWED {
+        assert_eq!(
+            ModbusFunction::from_wire(0x2b, 0x0e),
+            Some(ModbusFunction::ReadDeviceIdentification)
+        );
+        // 0x2B only with MEI 0x0E: 0x0D (CANopen) is refused, and so is every other MEI type.
+        for mei in 0..=255u8 {
             assert_eq!(
-                ModbusFunction::from_wire(f.function_code(), f.mei_type()),
-                Some(f)
+                ModbusFunction::from_wire(0x2b, mei).is_some(),
+                mei == 0x0e,
+                "MEI {mei:#04X}"
             );
         }
-        for write in [0x05, 0x06, 0x0f, 0x10, 0x15, 0x16, 0x17, 0x08, 0x2b] {
-            assert_eq!(ModbusFunction::from_wire(write, 0x0d), None);
+        // Every write, diagnostic and program function is refused.
+        for write in [0x05, 0x06, 0x0f, 0x10, 0x15, 0x16, 0x17, 0x08, 0x0b, 0x0c] {
+            assert_eq!(ModbusFunction::from_wire(write, 0), None, "0x{write:02X}");
         }
+    }
+
+    #[test]
+    fn modbus_read_functions_encode_their_window_and_decode_back() {
+        for (f, count) in [
+            (ModbusFunction::ReadCoils, 16),
+            (ModbusFunction::ReadDiscreteInputs, 2000),
+            (ModbusFunction::ReadHoldingRegisters, 125),
+            (ModbusFunction::ReadInputRegisters, 1),
+        ] {
+            let request = ModbusRequest::read(7, f, 0x1234, count).unwrap();
+            let bytes = request.encode();
+            // MBAP is 7 bytes; the read PDU is function + start(2) + count(2).
+            assert_eq!(bytes.len(), 12, "{}", f.name());
+            assert_eq!(bytes[..4], [0x4e, 0x53, 0, 0]);
+            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), 6);
+            assert_eq!(bytes[6], 7);
+            assert_eq!(bytes[7], f.function_code());
+            assert_eq!(u16::from_be_bytes([bytes[8], bytes[9]]), 0x1234);
+            assert_eq!(u16::from_be_bytes([bytes[10], bytes[11]]), count);
+            assert_eq!(ModbusFunction::of_frame(&bytes), Some(f));
+        }
+        // The request is a value: the window is carried, not recomputed.
+        let request = ModbusRequest::read(1, ModbusFunction::ReadHoldingRegisters, 10, 4).unwrap();
+        assert_eq!(
+            request.read_plan(),
+            ModbusRead {
+                start: 10,
+                count: 4
+            }
+        );
+        assert_eq!(request.function(), ModbusFunction::ReadHoldingRegisters);
+        assert!(request.info().label().contains("start 10 count 4"));
+    }
+
+    #[test]
+    fn a_modbus_read_window_cannot_be_out_of_range() {
+        let f = ModbusFunction::ReadHoldingRegisters;
+        assert!(ModbusRequest::read(1, f, 0, 0).is_err(), "zero count");
+        assert!(
+            ModbusRequest::read(1, f, 0, 126).is_err(),
+            "above 125 registers"
+        );
+        assert!(ModbusRequest::read(1, ModbusFunction::ReadCoils, 0, 2001).is_err());
+        assert!(ModbusRequest::read(1, ModbusFunction::ReadCoils, 0, 2000).is_ok());
+        // A window that runs past the last address is refused, not wrapped.
+        assert!(ModbusRequest::read(1, f, 65535, 2).is_err());
+        assert!(ModbusRequest::read(1, f, 65534, 2).is_ok());
+        // The identification read is not an address read.
+        assert!(ModbusRequest::read(1, ModbusFunction::ReadDeviceIdentification, 0, 1).is_err());
     }
 
     #[test]
     fn modbus_every_encoded_request_decodes_to_the_allow_list() {
         for unit in 0..=255u8 {
             for f in ModbusFunction::ALLOWED {
-                let bytes = ModbusRequest::new(unit, f).encode();
-                assert_eq!(bytes.len(), 11);
+                let request = if f.is_address_read() {
+                    ModbusRequest::read(unit, f, 0x0102, 3).unwrap()
+                } else {
+                    ModbusRequest::new(unit, f)
+                };
+                let bytes = request.encode();
+                assert_eq!(bytes.len(), if f.is_address_read() { 12 } else { 11 });
                 assert_eq!(bytes[6], unit);
                 assert_eq!(ModbusFunction::of_frame(&bytes), Some(f));
-                // flipping the function code or MEI type to anything else is rejected
+                // The function code is the identity of the frame: changing it to any other
+                // value either selects another allow-listed function or is refused.
                 for value in 0..=255u8 {
-                    for at in [7, 8] {
-                        let mut mutated = bytes.clone();
-                        mutated[at] = value;
-                        assert_eq!(
-                            ModbusFunction::of_frame(&mutated).is_some(),
-                            value == bytes[at]
-                        );
-                    }
+                    let mut mutated = bytes.clone();
+                    mutated[7] = value;
+                    let expected = ModbusFunction::from_wire(value, bytes[8]);
+                    assert_eq!(
+                        ModbusFunction::of_frame(&mutated),
+                        expected,
+                        "{} unit {unit} function {value:#04X}",
+                        f.name()
+                    );
                 }
             }
         }

@@ -142,6 +142,7 @@ These apply to `scan` and `monitor`.
 | `--trace-method icmp\|tcp\|udp` | icmp | Traceroute method (implies `--trace`; tcp/udp only with `--fast`) |
 | `--trace-port N` | first open port | TCP traceroute port (never OT or printer ports) |
 | `--probes FILE` | | Extra service probes (TCP and UDP), merged over `data/probes.json` by name |
+| `--protocols LIST` | | Run the service detectors for these protocols only (`http,tls,smb`); the default runs all. Matched case-insensitively against a detector's name or its stem, so `http` selects `http-get`. It stops further probing for the others — it does not hide a service that a banner already identified |
 | `--script PATH` | | Rhai script, or folder of `.rhai` files, run against every host |
 | `--fast` | off | Leave Safe Mode (read-only OT still applies) |
 | `--syn` | off | SYN scan via Npcap/libpcap, IPv4 and IPv6 targets (routed ones via the gateway MAC when the route leaves through the capture interface; see [IPv6 targets](scanning-engine.md#ipv6-targets)); everything else TCP connect |

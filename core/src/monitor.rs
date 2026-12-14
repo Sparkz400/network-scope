@@ -895,6 +895,23 @@ fn sync_last(db: &Path, targets: &str, last: &mut Option<Last>) -> Result<(), St
     Ok(())
 }
 
+/// Runs `f` with a notify permit under the monitor's policy.
+///
+/// The delivery code is synchronous and has no scan gate of its own, so the permit is minted here
+/// and its lifetime is the call: a notification is `Observe` traffic and is still counted.
+fn with_notify_permit<R>(
+    policy: &crate::policy::Policy,
+    f: impl FnOnce(&crate::authority::Permit<'_, crate::authority::Observe>) -> R,
+) -> Result<R, String> {
+    let gate = crate::core::Gate::unlimited();
+    let effective = policy.resolve();
+    let mut cx = crate::authority::Cx::new(&gate, crate::authority::Lease::unbounded(&effective));
+    let permit = cx
+        .authorize::<crate::authority::Observe>(crate::policy::Technique::Notify)
+        .map_err(|denial| denial.explain())?;
+    Ok(f(&permit))
+}
+
 pub fn run(
     targets_text: &str,
     settings: scan::Settings,
@@ -1031,8 +1048,12 @@ pub fn run(
                 observations.extend(outcome.observations);
             }
             let dhcp_log = crate::sendlog::SentLog::new();
-            if cfg.dhcp_discover && !cfg.stopped() {
-                match crate::udp::dhcp_discover(Duration::from_secs(4), &dhcp_log) {
+            if cfg.dhcp_discover
+                && !cfg.stopped()
+                && let Ok(permit) = crate::core::Gate::unlimited()
+                    .authorize::<crate::authority::Observe>(crate::policy::Technique::DhcpDiscover)
+            {
+                match crate::udp::dhcp_discover(Duration::from_secs(4), &dhcp_log, &permit) {
                     Ok(offers) => {
                         for o in offers {
                             observations.push(crate::passive::Observation {
@@ -1151,7 +1172,14 @@ pub fn run(
             }
             // Delivery problems are reported and never end monitoring; what a sink did not take
             // is sent again with the next cycle.
-            for warning in outbox.deliver(&notify.sinks, &alerts, notify.timeout) {
+            let warnings = with_notify_permit(&settings.policy, |permit| {
+                outbox.deliver(&notify.sinks, &alerts, notify.timeout, permit)
+            })
+            .unwrap_or_else(|denial| {
+                eprintln!("Cycle {cycle}: alerts not delivered ({denial})");
+                vec![]
+            });
+            for warning in warnings {
                 eprintln!("Cycle {cycle}: alert delivery failed: {warning}");
             }
             // The bookkeeping comes after the alerts went out: a failure here costs the stored
@@ -1195,9 +1223,19 @@ pub fn run(
                 format!("Monitoring cycle {cycle} failed: {e}"),
             );
             emit(&notice);
-            for warning in
-                outbox.deliver(&notify.sinks, std::slice::from_ref(&notice), notify.timeout)
-            {
+            let warnings = with_notify_permit(&settings.policy, |permit| {
+                outbox.deliver(
+                    &notify.sinks,
+                    std::slice::from_ref(&notice),
+                    notify.timeout,
+                    permit,
+                )
+            })
+            .unwrap_or_else(|denial| {
+                eprintln!("Cycle {cycle}: the failure notice was not delivered ({denial})");
+                vec![]
+            });
+            for warning in warnings {
                 eprintln!("Cycle {cycle}: alert delivery failed: {warning}");
             }
             if failed >= MAX_FAILED_CYCLES {

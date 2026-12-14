@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:module-run:v1",
+  "title": "Module run",
+  "description": "Output of module run --format json: the findings a sandboxed WASM module emitted, the lines that were not valid findings, and why the module stopped if it did.",
+  "type": "object",
+  "required": [
+    "schema",
+    "module",
+    "version",
+    "hazard",
+    "ceiling",
+    "findings",
+    "unparsable",
+    "truncated",
+    "elapsed_ms",
+    "error"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/module-run/v1"
+    },
+    "module": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "hazard": {
+      "enum": [
+        "observe",
+        "elicit",
+        "traverse",
+        "mutate",
+        "ot-read"
+      ],
+      "description": "The highest hazard among the declared capabilities"
+    },
+    "ceiling": {
+      "enum": [
+        "observe",
+        "elicit",
+        "traverse",
+        "mutate",
+        "ot-read"
+      ],
+      "description": "The policy ceiling the module was checked against"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "unparsable": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Emitted lines that were not a valid finding"
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "The output cap stopped collection"
+    },
+    "elapsed_ms": {
+      "type": "integer"
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why the module stopped early"
+    }
+  }
+}

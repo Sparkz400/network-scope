@@ -6,7 +6,7 @@ use super::{Fields, Outcome, Service, connect, negotiate_once};
 use crate::{core::Gate, sendlog::PacketKind};
 use std::{net::IpAddr, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     time::timeout,
 };
 
@@ -23,7 +23,7 @@ use smb2::smb_dialect_name;
 /// leasing, large MTU, multichannel, persistent handles, directory leasing, encryption.
 const SMB2_CLIENT_CAPS: u32 = 0x7F;
 
-fn smb2_header(command: u16, message_id: u64) -> Vec<u8> {
+pub(crate) fn smb2_header(command: u16, message_id: u64) -> Vec<u8> {
     let mut m = vec![0xFE, b'S', b'M', b'B'];
     m.extend(64u16.to_le_bytes()); // structure size
     m.extend([0; 2]); // credit charge
@@ -40,7 +40,7 @@ fn smb2_header(command: u16, message_id: u64) -> Vec<u8> {
     m
 }
 
-fn netbios_frame(m: Vec<u8>) -> Vec<u8> {
+pub(crate) fn netbios_frame(m: Vec<u8>) -> Vec<u8> {
     let mut packet = vec![0];
     packet.extend(&(m.len() as u32).to_be_bytes()[1..]);
     packet.extend(m);
@@ -244,7 +244,14 @@ async fn smb2_exchange(ip: IpAddr, port: u16, limit: Duration, gate: &Gate) -> (
         return (vec![], Fields::new());
     };
     gate.note(PacketKind::SmbNegotiate, "SMB2 negotiate");
-    if s.write_all(&smb2_negotiate_request()).await.is_err() {
+    let Ok(permit) = gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Smb)
+    else {
+        return (vec![], Fields::new());
+    };
+    if crate::wire::write_all(&mut s, &smb2_negotiate_request(), &permit)
+        .await
+        .is_err()
+    {
         return (vec![], Fields::new());
     }
     let reply = read_frame(&mut s, limit).await;
@@ -254,7 +261,13 @@ async fn smb2_exchange(ip: IpAddr, port: u16, limit: Duration, gate: &Gate) -> (
             PacketKind::SmbNegotiate,
             "NTLM SESSION_SETUP (no AUTHENTICATE)",
         );
-        s.write_all(&smb2_session_setup_request()).await.is_ok()
+        let Ok(permit) = gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Smb)
+        else {
+            return (reply, Fields::new());
+        };
+        crate::wire::write_all(&mut s, &smb2_session_setup_request(), &permit)
+            .await
+            .is_ok()
     } {
         ntlm = parse_ntlm_challenge(&read_frame(&mut s, limit).await);
     }
@@ -324,6 +337,7 @@ mod tests {
     use super::*;
     use crate::service::{identity_entries, tests::serve};
     use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn smb_request_and_responses() {

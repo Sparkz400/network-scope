@@ -231,20 +231,25 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     // `service install --dry-run` prints the service command line (it sends nothing either);
     // `history prune --dry-run` counts what it would delete.
     if opts.contains_key("dry-run")
-        && !matches!(command.as_str(), "service" | "history")
+        && !matches!(command.as_str(), "service" | "history" | "web" | "vault")
         && !dryrun::COMMANDS.contains(&command.as_str())
     {
         return Err(format!(
-            "--dry-run applies to {}, service install and history prune only",
+            "--dry-run applies to {}, service install, history prune and vault close only",
             dryrun::COMMANDS.join(", ")
         ));
     }
     if (opts.contains_key("record") || opts.contains_key("replay-check")) && command != "scan" {
         return Err("--record and --replay-check apply to scan only".into());
     }
-    if opts.contains_key("sent-log") && !matches!(command.as_str(), "scan" | "trace" | "dcp") {
+    if opts.contains_key("sent-log")
+        && !matches!(
+            command.as_str(),
+            "scan" | "trace" | "dcp" | "ot-read" | "auth-check" | "web" | "kerberos"
+        )
+    {
         return Err(
-            "--sent-log applies to scan, trace and dcp (monitor stores the log with each scan: see export --format json)".into(),
+            "--sent-log applies to scan, trace, dcp and ot-read (monitor stores the log with each scan: see export --format json)".into(),
         );
     }
     if (opts.contains_key("randomize") || opts.contains_key("targets-file")) && command != "scan" {

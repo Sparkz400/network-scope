@@ -96,13 +96,25 @@ type MacResult = Result<[u8; 6], String>;
 type HopResult = Result<Ipv4Addr, String>;
 
 /// The link an I/O thread transmits on and reads from (a capture handle in production).
+///
+/// `send` requires a permit of the `Observe` class (PLAN.md W2): everything on this seam — a SYN,
+/// the RST that closes a half-open connection, an ARP request, a traceroute probe — is an
+/// observation, and the I/O thread mints one permit per frame from the run's lease.
 pub(crate) trait Wire {
-    fn send(&mut self, frame: &[u8]) -> Result<(), String>;
+    fn send(
+        &mut self,
+        frame: &[u8],
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> Result<(), String>;
     fn next(&mut self) -> Result<Option<Vec<u8>>, String>;
 }
 impl Wire for Capture {
-    fn send(&mut self, frame: &[u8]) -> Result<(), String> {
-        Capture::send(self, frame)
+    fn send(
+        &mut self,
+        frame: &[u8],
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> Result<(), String> {
+        Capture::send(self, frame, permit)
     }
     fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
         Capture::next(self)
@@ -498,7 +510,11 @@ impl SynEngine {
     /// Opens the capture on the I/O thread and reports driver errors synchronously.
     /// `gate` is the scan's shared rate limiter: every SYN, including retransmits,
     /// takes one token from it, so the rate is applied exactly once.
-    pub fn start(s: &Settings, gate: Arc<Gate>) -> Result<Arc<Self>, String> {
+    pub fn start(
+        s: &Settings,
+        gate: Arc<Gate>,
+        lease: crate::authority::Lease,
+    ) -> Result<Arc<Self>, String> {
         let source_ip: Ipv4Addr = s
             .source_ip
             .parse()
@@ -532,7 +548,7 @@ impl SynEngine {
                 match opened {
                     Ok((cap, v6_refused)) => {
                         let _ = ready_tx.send(Ok(v6_refused));
-                        io_loop(cap, rx, source_mac, io_gate, timing);
+                        io_loop(cap, rx, source_mac, io_gate, timing, lease);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -553,9 +569,16 @@ impl SynEngine {
                 Arc::new(move |ip| crate::platform::next_hop(ip, source_ip, &route_interface)),
                 Arc::new(move |ip| crate::ipv6::route_of(ip, &route_link)),
             ),
-            Arc::new(move |ip| match ip {
-                IpAddr::V4(_) => crate::platform::mac(ip),
-                IpAddr::V6(v6) => crate::platform::neighbor6(v6, &neighbor_link, &neighbors),
+            Arc::new(move |ip| {
+                // The neighbour resolution is part of the SYN engine's own explicit technique set.
+                let allowed =
+                    crate::authority::Allowed::explicit(crate::policy::Technique::ArpLookup);
+                match ip {
+                    IpAddr::V4(_) => crate::platform::mac(ip, allowed),
+                    IpAddr::V6(v6) => {
+                        crate::platform::neighbor6(v6, &neighbor_link, &neighbors, allowed)
+                    }
+                }
             }),
         ))
     }
@@ -778,7 +801,11 @@ fn io_loop<W: Wire>(
     mac: [u8; 6],
     gate: Arc<Gate>,
     timing: Timing,
+    lease: crate::authority::Lease,
 ) {
+    // One session: every frame this thread puts on the wire is authorised here, against the
+    // ceiling the run's policy set (PLAN.md W2).
+    let mut cx = crate::authority::Cx::new(&gate, lease);
     let mut adaptive = timing.adaptive.then(Adaptive::new);
     // Probes sent at least once and not yet answered, expired or dropped.
     let mut in_flight = 0usize;
@@ -852,16 +879,20 @@ fn io_loop<W: Wire>(
             let Some(p) = pending.get_mut(&key) else {
                 continue;
             };
-            let sent = segment(
-                (p.source, mac),
-                (key.0, p.mac),
-                (key.2, key.1),
-                TcpFlags::SYN,
-                p.cookie,
-                0,
-            )
-            .ok_or_else(|| "Source and target address families differ".to_string())
-            .and_then(|frame| wire.send(&frame));
+            let sent =
+                match cx.authorize::<crate::authority::Observe>(crate::policy::Technique::TcpSyn) {
+                    Ok(permit) => segment(
+                        (p.source, mac),
+                        (key.0, p.mac),
+                        (key.2, key.1),
+                        TcpFlags::SYN,
+                        p.cookie,
+                        0,
+                    )
+                    .ok_or_else(|| "Source and target address families differ".to_string())
+                    .and_then(|frame| wire.send(&frame, &permit)),
+                    Err(denial) => Err(denial.explain()),
+                };
             if let Err(e) = sent {
                 if let Some(p) = pending.remove(&key) {
                     if p.sends > 0 {
@@ -936,7 +967,13 @@ fn io_loop<W: Wire>(
                                         PacketKind::TcpSyn,
                                         "RST closing a half-open connection",
                                     );
-                                    let _ = wire.send(&rst);
+                                    // The RST is part of the same observation; a refused permit
+                                    // leaves the half-open socket to the target's own timeout.
+                                    if let Ok(permit) = cx.authorize::<crate::authority::Observe>(
+                                        crate::policy::Technique::TcpSyn,
+                                    ) {
+                                        let _ = wire.send(&rst, &permit);
+                                    }
                                 }
                                 (PortState::Open, Some(fp))
                             }
@@ -1134,7 +1171,10 @@ fn trace_loop<W: Wire>(
     macs: ([u8; 6], [u8; 6]),
     timeout: Duration,
     gate: &Gate,
+    lease: &crate::authority::Lease,
 ) -> Result<Vec<(u8, HopReply)>, String> {
+    // A traceroute probe is an observation; every TTL wave mints its own permit (PLAN.md W2).
+    let mut cx = crate::authority::Cx::new(gate, lease.clone());
     let (source, dest) = ((probe.source, macs.0), (probe.dest, macs.1));
     let mut replies = vec![];
     let mut first = 1u8;
@@ -1144,14 +1184,20 @@ fn trace_loop<W: Wire>(
         for ttl in first..=last {
             take_blocking(gate, PacketKind::Traceroute, "TCP SYN, TTL sweep");
             let local = probe.base + u16::from(ttl);
-            wire.send(&build_ttl(
-                source,
-                dest,
-                (local, probe.port),
-                TcpFlags::SYN,
-                (probe.seq(ttl), 0),
-                ttl,
-            ))?;
+            let permit = cx
+                .authorize::<crate::authority::Observe>(crate::policy::Technique::Traceroute)
+                .map_err(|d| d.explain())?;
+            wire.send(
+                &build_ttl(
+                    source,
+                    dest,
+                    (local, probe.port),
+                    TcpFlags::SYN,
+                    (probe.seq(ttl), 0),
+                    ttl,
+                ),
+                &permit,
+            )?;
             sent_at.insert(ttl, Instant::now());
         }
         let deadline = Instant::now() + timeout;
@@ -1168,14 +1214,20 @@ fn trace_loop<W: Wire>(
                 // Close the half-open connection, as the SYN engine does.
                 let local = probe.base + u16::from(a.ttl);
                 gate.note(PacketKind::TcpSyn, "RST closing a half-open connection");
-                wire.send(&build(
-                    source,
-                    dest,
-                    (local, probe.port),
-                    TcpFlags::RST | TcpFlags::ACK,
-                    probe.seq(a.ttl).wrapping_add(1),
-                    server_seq.wrapping_add(1),
-                ))?;
+                let permit = cx
+                    .authorize::<crate::authority::Observe>(crate::policy::Technique::TcpSyn)
+                    .map_err(|d| d.explain())?;
+                wire.send(
+                    &build(
+                        source,
+                        dest,
+                        (local, probe.port),
+                        TcpFlags::RST | TcpFlags::ACK,
+                        probe.seq(a.ttl).wrapping_add(1),
+                        server_seq.wrapping_add(1),
+                    ),
+                    &permit,
+                )?;
             }
             let Some(sent) = sent_at.get(&a.ttl) else {
                 continue;
@@ -1208,6 +1260,7 @@ pub fn tcp_trace(
     max_hops: u8,
     timeout_ms: u32,
     gate: &Gate,
+    lease: &crate::authority::Lease,
 ) -> Result<Vec<(u8, HopReply)>, String> {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT_BASE: AtomicU16 = AtomicU16::new(0);
@@ -1224,7 +1277,8 @@ pub fn tcp_trace(
     let l2 = crate::platform::next_hop(ip, source_ip, &s.interface)?.l2_address(ip);
     // The neighbor lookup can emit an ARP request.
     take_blocking(gate, PacketKind::NeighborLookup, "OS neighbor lookup");
-    let dest_mac = crate::platform::mac(IpAddr::V4(l2))
+    let allowed = crate::authority::Allowed::explicit(crate::policy::Technique::ArpLookup);
+    let dest_mac = crate::platform::mac(IpAddr::V4(l2), allowed)
         .ok_or_else(|| format!("No ARP answer from next hop {l2}"))
         .and_then(|m| crate::capture::mac(&m))?;
     let mut cap = Capture::open_with(&s.interface, false, Some(&trace_filter(source_ip)))?;
@@ -1244,6 +1298,7 @@ pub fn tcp_trace(
         (source_mac, dest_mac),
         Duration::from_millis(u64::from(timeout_ms.max(1))),
         gate,
+        lease,
     )
 }
 
@@ -1390,7 +1445,11 @@ mod tests {
         inbox: VecDeque<Vec<u8>>,
     }
     impl Wire for FakeWire {
-        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        fn send(
+            &mut self,
+            frame: &[u8],
+            _permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+        ) -> Result<(), String> {
             let eth = EthernetPacket::new(frame).unwrap();
             let ip = Ipv4Packet::new(eth.payload()).unwrap();
             let tcp = TcpPacket::new(ip.payload()).unwrap();
@@ -1428,7 +1487,16 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new(gate);
-        std::thread::spawn(move || io_loop(wire, rx, [2; 6], gate, Timing::FIXED));
+        std::thread::spawn(move || {
+            io_loop(
+                wire,
+                rx,
+                [2; 6],
+                gate,
+                Timing::FIXED,
+                crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
+            )
+        });
         (tx, sent)
     }
 
@@ -1615,7 +1683,16 @@ mod tests {
             floor: Duration::from_millis(floor_ms),
         };
         let gate = Arc::new(Gate::unlimited());
-        std::thread::spawn(move || io_loop(wire, rx, [2; 6], gate, timing));
+        std::thread::spawn(move || {
+            io_loop(
+                wire,
+                rx,
+                [2; 6],
+                gate,
+                timing,
+                crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
+            )
+        });
         (tx, sent)
     }
 
@@ -1668,7 +1745,11 @@ mod tests {
         scheduled: Vec<(Instant, Vec<u8>)>,
     }
     impl Wire for DelayWire {
-        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        fn send(
+            &mut self,
+            frame: &[u8],
+            _permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+        ) -> Result<(), String> {
             let eth = EthernetPacket::new(frame).unwrap();
             let ip = Ipv4Packet::new(eth.payload()).unwrap();
             let tcp = TcpPacket::new(ip.payload()).unwrap();
@@ -1727,7 +1808,16 @@ mod tests {
             adaptive: true,
             floor: Duration::from_millis(20),
         };
-        std::thread::spawn(move || io_loop(wire, rx, [2; 6], Arc::new(Gate::unlimited()), timing));
+        std::thread::spawn(move || {
+            io_loop(
+                wire,
+                rx,
+                [2; 6],
+                Arc::new(Gate::unlimited()),
+                timing,
+                crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
+            )
+        });
         let ask = |ip: Ipv4Addr, port: u16, timeout_ms: u64, retries: u32| {
             let (reply, answer) = oneshot::channel();
             tx.send(Request {
@@ -1860,7 +1950,11 @@ mod tests {
         f
     }
     impl Wire for PathWire {
-        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        fn send(
+            &mut self,
+            frame: &[u8],
+            _permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+        ) -> Result<(), String> {
             let eth = EthernetPacket::new(frame).unwrap();
             let ip = Ipv4Packet::new(eth.payload()).unwrap();
             let tcp = TcpPacket::new(ip.payload()).unwrap();
@@ -1921,6 +2015,7 @@ mod tests {
             ([2; 6], [3; 6]),
             Duration::from_millis(200),
             &Gate::unlimited(),
+            &crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
         )
         .unwrap();
         // Waves 1-3 and 4-6: the target answered TTL 5 and 6; nothing beyond is sent.
@@ -1949,6 +2044,7 @@ mod tests {
             ([2; 6], [3; 6]),
             Duration::from_millis(200),
             &Gate::per_second(20.0, 1.0),
+            &crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
         )
         .unwrap();
         assert_eq!(wire.syns, [1, 2, 3]);
@@ -2145,7 +2241,11 @@ mod tests {
         inbox: VecDeque<Vec<u8>>,
     }
     impl Wire for Wire6 {
-        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        fn send(
+            &mut self,
+            frame: &[u8],
+            _permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+        ) -> Result<(), String> {
             let eth = EthernetPacket::new(frame).unwrap();
             assert_eq!(eth.get_ethertype(), EtherTypes::Ipv6);
             assert!(tcp6_checksum_ok(frame));
@@ -2190,7 +2290,14 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            io_loop(wire, rx, [2; 6], Arc::new(Gate::unlimited()), Timing::FIXED)
+            io_loop(
+                wire,
+                rx,
+                [2; 6],
+                Arc::new(Gate::unlimited()),
+                Timing::FIXED,
+                crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
+            )
         });
         let ask = |ip: IpAddr, source: IpAddr, port: u16| {
             let (reply, answer) = oneshot::channel();

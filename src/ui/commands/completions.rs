@@ -170,12 +170,12 @@ compdef _network_scope network-scope network-scope.exe network-scope-cli network
                 format!("-n __network_scope_at_command -f -a '{commands}'"),
                 format!("-n '__fish_seen_subcommand_from completions' -f -a '{SHELLS}'"),
             ];
-            for flag in FLAGS {
+            for &flag in FLAGS {
                 // `--quiet` is also accepted before the command.
                 let when = if flag == "quiet" { "" } else { after };
                 lines.push(format!("{when}-l {flag}"));
             }
-            for value in VALUES {
+            for &value in VALUES {
                 lines.push(if value == "format" {
                     format!("{after}-l format -x -a '{FORMATS}'")
                 } else if FILE_VALUES.contains(&value) {

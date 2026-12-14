@@ -23,6 +23,20 @@ Every JSON document the program prints names its format in a top-level `schema` 
 | `unknown-banners` | `fingerprints export-unknown` | The unidentified banners for a [fingerprint contribution](contributing-fingerprints.md); keeps its own `format` and `version` members |
 | `import-summary` | `import KIND FILE --format json` | `kind`, `merged`, `skipped`, `notes` |
 | `dry-run` | `scan`, `monitor`, `trace` and `dcp` with `--dry-run --format json`; the MCP `scan` tool with `dry_run` | `command`, `packets_sent` (always 0), `groups` or `packets`, `scope` |
+| `attack-graph` | `graph --format json` | `targets`, `nodes`, `edges` (each with `hazard` and `evidence`) and `tier0`; edges are potential, not proved |
+| `attack-surface` | `vault audit --format json` | `targets`, `hosts`, `services` and the ranked `findings`, each with the hazard of its next move |
+| `web-crawl` | `web crawl --format json` | `start`, `pages`, `links`, `forms` (with field names and kinds), `errors`, `disallowed`, `stopped` |
+| `vault-rotation` | `vault rotate --format json` | `path`, `files`, and the `digest`/`previous` of the re-sealed container; neither passphrase appears |
+| `web-mutate` | `web mutate --format json` | `target`, `file`, `steps` (PUT/GET/DELETE with status), `cleanup` outcome, `dry_run`, `round_trip` |
+| `web-discovery` | `web discover --format json` | `start`, `pages`, `findings` (each with `proves` and `does_not_prove`), `probes`, `notes` |
+| `attack-graph-growth` | `graph A --base B --format json` | `nodes_added`/`nodes_removed`, `edges_added`/`edges_removed`, `new_tier0_paths` (path + riskiest hazard), `notes` |
+| `ot-program-diff` | `diff A B --ot --format json` | `devices` (each change with class, from/to, `proves` and `does_not_prove`), `appeared`, `vanished`, `fields_compared`, `notes` |
+| `backtest` | `backtest --format json` | `scans`, `new`/`gone` deltas (rule, severity, host, port, evidence, scan), the per-rule `rules` table, `findings_now`/`findings_then`, `notes` |
+| `host-telemetry` | `host inventory --format json` | `platform`, `items` (each with an attack and a defence reading), `unknown` (the sources that could not be read) |
+| `kerberos-asrep` | `kerberos asrep --format json` | `kdc`, `realm`, `asked`, `roastable`, and `captured_hashes` always `0` (D6) |
+| `kerberos-directory` | `kerberos directory --format json` | `base`, `inspected`, `asrep_roastable`, `kerberoastable` (account and SPNs), `captured_hashes` always `0` |
+| `kerberos-adcs` | `kerberos adcs --format json` | `base`, `templates` (flags, EKUs and ESC findings), `flagged`, `captured_certificates` always `0` |
+| `module-run` | `module run --format json` | `module`, `version`, `hazard`, `ceiling`, `findings`, `unparsable`, `truncated`, `elapsed_ms`, `error` |
 | `scan-event` | `scan --stream` | One live event per line: `event` (`host-up`, `port-open`, `host-done`), `ip`, `port` or `open`, `elapsed_ms` |
 | `mcp-where-seen`, `mcp-devices`, `mcp-findings-gained`, `mcp-scan`, `mcp-scan-status` | The MCP tools `search_inventory`, `list_devices` (without `detail`; with `detail: true` it returns `devices`), `findings_gained`, `scan` and `scan_status` (also `scan` with `background: true`) ([MCP server](mcp.md)); the other MCP tools return the kinds above | Search matches, short device records, hosts that gained a finding, a scan summary, the state of a background scan |
 

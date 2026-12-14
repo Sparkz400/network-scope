@@ -1146,6 +1146,30 @@ mod tests {
     }
 
     #[test]
+    fn the_injection_corpus_is_defused_at_every_prose_sink() {
+        // The same corpus the text module tests: ANSI, bidi overrides, zero-width, CRLF, prompt
+        // injection, JSON breakers, shell metacharacters, a 10 KB name.
+        for raw in crate::text::CORPUS_FOR_SINKS {
+            let escaped = esc(raw);
+            assert!(!escaped.contains('<'), "HTML sink: {raw:?}");
+            assert!(!escaped.contains('>'), "HTML sink: {raw:?}");
+            assert!(!escaped.contains('"'), "HTML attribute sink: {raw:?}");
+            let cell = crate::scan::csv_cell(raw);
+            assert!(cell.starts_with('"'), "CSV cell must be quoted: {raw:?}");
+            if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) && raw.parse::<f64>().is_err() {
+                assert!(
+                    cell.starts_with("\"'"),
+                    "CSV formula must be defused: {raw:?}"
+                );
+            }
+            // Markdown table cells cannot break the row: `md` escapes the pipe and the newline.
+            let cell = md(raw);
+            assert!(!cell.contains('|'), "Markdown cell: {raw:?}");
+            assert!(!cell.contains('\n'), "Markdown cell: {raw:?}");
+        }
+    }
+
+    #[test]
     fn report_has_all_sections_and_escapes_everything() {
         let html = html(&snapshot(), None, 1_700_000_000);
         for section in [

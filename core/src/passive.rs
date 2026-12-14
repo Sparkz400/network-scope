@@ -757,14 +757,17 @@ pub fn start(interface: String, seconds: u64, dcp_source: Option<[u8; 6]>) -> Li
         seconds,
         dcp_source,
         std::sync::Arc::new(crate::sendlog::SentLog::new()),
+        crate::authority::Lease::explicit(crate::policy::Technique::DcpIdentify),
     )
 }
 /// [`start`], counting the DCP Identify frame (the only packet this capture can send) in `sent`.
+/// `lease` is who may send it: the frame needs a permit minted from it (PLAN.md W2).
 pub fn start_logged(
     interface: String,
     seconds: u64,
     dcp_source: Option<[u8; 6]>,
     sent: std::sync::Arc<crate::sendlog::SentLog>,
+    lease: crate::authority::Lease,
 ) -> Listening {
     let (tx, receiver) = mpsc::sync_channel(4096);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -776,13 +779,22 @@ pub fn start_logged(
             let mut cap = crate::capture::Capture::open(&interface)?;
             if let Some(source) = dcp_source {
                 // Identify All only. No Set, Reset, Signal or address assignment: the frame
-                // type has no such value (see `ot::readonly`).
+                // type has no such value (see `ot::readonly`). The frame needs a permit of the
+                // OtRead class, minted here from the lease the caller supplied.
+                let gate = crate::core::Gate::new(1000).with_log(sent.clone());
+                let mut cx = crate::authority::Cx::new(&gate, lease);
+                let permit = cx
+                    .authorize::<crate::authority::OtRead>(crate::policy::Technique::DcpIdentify)
+                    .map_err(|d| d.explain())?;
                 crate::ot::readonly::DcpFrameTx::new(&mut cap)
                     .with_log(sent)
-                    .send(&crate::ot::readonly::DcpRequest::new(
-                        source,
-                        crate::ot::readonly::DcpService::IdentifyAll,
-                    ))?;
+                    .send(
+                        &crate::ot::readonly::DcpRequest::new(
+                            source,
+                            crate::ot::readonly::DcpService::IdentifyAll,
+                        ),
+                        &permit,
+                    )?;
             }
             let end = Instant::now() + Duration::from_secs(seconds.clamp(1, 86400));
             pump(

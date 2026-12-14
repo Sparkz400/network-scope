@@ -341,6 +341,11 @@ pub fn host(
         );
         if let Some(db) = db {
             for p in &db.probes {
+                // `--protocols`: a filtered-out detector is not planned, so the dry run shows what
+                // the scan will actually send.
+                if !service::protocol_selected(&s.protocols, &p.name) {
+                    continue;
+                }
                 let covered: Vec<u16> = p
                     .ports
                     .iter()
@@ -796,6 +801,30 @@ pub fn wol(destination: std::net::Ipv4Addr) -> HostPlan {
         crate::wol::DETAIL,
         format!("{destination}:{} (UDP broadcast)", crate::wol::PORT),
         "once",
+    );
+    plan
+}
+
+/// The plan of `ot-read` (nothing is sent by planning it): one read-only Modbus/TCP request for a
+/// bounded register or coil window.
+pub fn ot_modbus_read(
+    ip: std::net::IpAddr,
+    request: crate::ot::readonly::ModbusRequest,
+) -> HostPlan {
+    use crate::ot::readonly::ReadOnlyRequest;
+    let label = request.info().label();
+    let mut plan = HostPlan {
+        packets: vec![],
+        notes: vec![
+            "read-only: the request type has no write, control or program form".into(),
+            "one connection, one request, closed after the reply".into(),
+        ],
+    };
+    plan.push(
+        PacketKind::OtRequest,
+        &label,
+        format!("{ip}:502"),
+        "once, on explicit request",
     );
     plan
 }

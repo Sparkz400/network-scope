@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:kerberos-adcs:v1",
+  "title": "ADCS template report",
+  "description": "Output of kerberos adcs --format json: certificate templates and the ESC findings their flags support. ESC4-ESC8 and enrolment rights are not evaluated, and the text report says so.",
+  "type": "object",
+  "required": [
+    "schema",
+    "base",
+    "templates",
+    "flagged",
+    "captured_certificates",
+    "authorities",
+    "authorities_unknown"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/kerberos-adcs/v1"
+    },
+    "base": {
+      "type": "string"
+    },
+    "templates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "display_name",
+          "name_flag",
+          "enrollment_flag",
+          "ekus",
+          "esc1",
+          "esc2_candidate",
+          "esc3_candidate",
+          "findings"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "name_flag": {
+            "type": "integer",
+            "description": "msPKI-Certificate-Name-Flag"
+          },
+          "enrollment_flag": {
+            "type": "integer",
+            "description": "msPKI-Enrollment-Flag"
+          },
+          "ekus": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "esc1": {
+            "type": "boolean"
+          },
+          "esc2_candidate": {
+            "type": "boolean"
+          },
+          "esc3_candidate": {
+            "type": "boolean"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "flagged": {
+      "type": "integer",
+      "description": "Templates with at least one finding"
+    },
+    "captured_certificates": {
+      "const": 0
+    },
+    "authorities": {
+      "type": "array",
+      "description": "The certificate authorities the directory names (pKIEnrollmentService objects) and the templates each publishes; a flagged template only matters if a CA publishes it",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "host",
+          "templates",
+          "findings"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "templates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "authorities_unknown": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why the CA side was not read; the template findings are conditional when this is set"
+    }
+  }
+}

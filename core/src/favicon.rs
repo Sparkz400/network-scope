@@ -27,7 +27,7 @@
 use crate::{core::Gate, pivot, scan::Host, sendlog::PacketKind};
 use std::{net::IpAddr, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
     time::timeout,
 };
@@ -132,7 +132,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     (peer, note): (std::net::SocketAddr, &str),
 ) -> Option<Vec<u8>> {
     gate.log().capture(peer, false, true, request, note);
-    s.write_all(request).await.ok()?;
+    let permit = gate
+        .authorize::<crate::authority::Observe>(crate::policy::Technique::Favicon)
+        .ok()?;
+    crate::wire::write_all(s, request, &permit).await.ok()?;
     let mut data = vec![];
     let mut chunk = [0u8; 8192];
     while data.len() < MAX_RESPONSE {

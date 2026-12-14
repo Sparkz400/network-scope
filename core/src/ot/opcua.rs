@@ -245,12 +245,13 @@ async fn receive<S: AsyncRead + Unpin>(s: &mut S) -> Result<([u8; 4], Vec<u8>), 
 /// Sends a MSG request (GetEndpoints or FindServers) and collects its response chunks.
 async fn service(
     s: &mut OtStream,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
     channel: u32,
     token: u32,
     request: &OpcUaRequest,
 ) -> Result<Vec<u8>, String> {
     let sequence = request.message().request_id();
-    s.send(request).await.map_err(|e| e.to_string())?;
+    s.send(request, permit).await.map_err(|e| e.to_string())?;
     let mut result = vec![];
     for _ in 0..32 {
         let (kind, b) = receive(s).await?;
@@ -275,7 +276,11 @@ async fn service(
     }
     Err("Too many UA chunks".into())
 }
-pub async fn discover(ip: IpAddr, gate: &Gate) -> Result<Fields, String> {
+pub async fn discover(
+    ip: IpAddr,
+    gate: &Gate,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let url = format!(
         "opc.tcp://{}:4840",
         if ip.is_ipv6() {
@@ -288,11 +293,16 @@ pub async fn discover(ip: IpAddr, gate: &Gate) -> Result<Fields, String> {
         .await
         .map_err(super::connect_error)?
         .with_log(gate.log().clone());
-    discover_stream(s, &url, gate).await
+    discover_stream(s, &url, gate, permit).await
 }
-async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Result<Fields, String> {
+async fn discover_stream(
+    s: impl Into<OtStream>,
+    url: &str,
+    gate: &Gate,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut s = s.into();
-    s.send(&OpcUaRequest::hello(url))
+    s.send(&OpcUaRequest::hello(url), permit)
         .await
         .map_err(|e| e.to_string())?;
     let (kind, _) = receive(&mut s).await?;
@@ -300,7 +310,7 @@ async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Resu
         return Err("UA hello rejected".into());
     }
     gate.wait().await;
-    s.send(&OpcUaRequest::open_secure_channel())
+    s.send(&OpcUaRequest::open_secure_channel(), permit)
         .await
         .map_err(|e| e.to_string())?;
     let (kind, b) = receive(&mut s).await?;
@@ -311,6 +321,7 @@ async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Resu
     gate.wait().await;
     let b = service(
         &mut s,
+        permit,
         channel,
         token,
         &OpcUaRequest::get_endpoints(channel, token, url),
@@ -320,6 +331,7 @@ async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Resu
     gate.wait().await;
     match service(
         &mut s,
+        permit,
         channel,
         token,
         &OpcUaRequest::find_servers(channel, token, url),
@@ -338,7 +350,7 @@ async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Resu
     }
     // CloseSecureChannel has no response.
     let _ = s
-        .send(&OpcUaRequest::close_secure_channel(channel, token))
+        .send(&OpcUaRequest::close_secure_channel(channel, token), permit)
         .await;
     Ok(fields)
 }
@@ -346,6 +358,17 @@ async fn discover_stream(s: impl Into<OtStream>, url: &str, gate: &Gate) -> Resu
 mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, net::TcpStream};
+
+    // Test-only shim: `discover_stream` takes a permit, and the shared test permit keeps the
+    // mock server and the assertions readable.
+    async fn discover_stream(
+        s: impl Into<OtStream>,
+        url: &str,
+        gate: &crate::core::Gate,
+    ) -> Result<Fields, String> {
+        let permit = crate::ot::test_permit();
+        super::discover_stream(s, url, gate, &permit).await
+    }
     fn u32le(b: &mut Vec<u8>, v: u32) {
         b.extend_from_slice(&v.to_le_bytes());
     }

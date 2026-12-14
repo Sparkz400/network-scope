@@ -565,7 +565,17 @@ impl Scanner {
         }
         let log = std::sync::Arc::new(crate::sendlog::SentLog::new());
         let gate = crate::core::Gate::new(1000).with_log(log.clone());
-        match wol::send(mac, destination, &gate) {
+        // The desktop button is the operator asking for this one packet: an explicit command, so
+        // the lease is raised to the technique's own class (PLAN.md W2).
+        let mut cx = crate::authority::Cx::new(
+            &gate,
+            crate::authority::Lease::explicit(crate::policy::Technique::Wol),
+        );
+        let sent = cx
+            .authorize::<crate::authority::Mutate>(crate::policy::Technique::Wol)
+            .map_err(|d| d.explain())
+            .and_then(|permit| wol::send(mac, destination, &permit, &gate));
+        match sent {
             Ok(()) => {
                 self.error.clear();
                 self.status = tr!(

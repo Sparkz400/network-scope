@@ -37,11 +37,7 @@
 //! only enables it outside Safe Mode and with `--jarm`.
 use crate::{core::Gate, fingerprint, sendlog::PacketKind, tls};
 use std::{net::IpAddr, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 
 /// Cipher suites offered by the "ALL" probes, in the reference's order.
 const ALL: [u16; 69] = [
@@ -583,7 +579,20 @@ pub async fn fingerprint(
             tokio::time::sleep(pace).await;
         }
         gate.wait_for(PacketKind::TlsClientHello, DETAIL).await;
-        match send(ip, port, &client_hello(p, &host, &Nonces::fresh()), limit).await {
+        let Ok(permit) =
+            gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Jarm)
+        else {
+            return Some("0".repeat(62));
+        };
+        match send(
+            ip,
+            port,
+            &client_hello(p, &host, &Nonces::fresh()),
+            limit,
+            &permit,
+        )
+        .await
+        {
             Reply::Timeout => return Some("0".repeat(62)),
             Reply::Nothing => lines.push(response_line(None)),
             Reply::Data(d) => lines.push(response_line(parse_response(&d).as_ref())),
@@ -592,14 +601,23 @@ pub async fn fingerprint(
     Some(hash(&lines))
 }
 
-async fn send(ip: IpAddr, port: u16, hello: &[u8], limit: Duration) -> Reply {
+async fn send(
+    ip: IpAddr,
+    port: u16,
+    hello: &[u8],
+    limit: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+) -> Reply {
     let Ok(connected) = timeout(limit, TcpStream::connect((ip, port))).await else {
         return Reply::Timeout;
     };
     let Ok(mut stream) = connected else {
         return Reply::Nothing;
     };
-    if stream.write_all(hello).await.is_err() {
+    if crate::wire::write_all(&mut stream, hello, permit)
+        .await
+        .is_err()
+    {
         return Reply::Nothing;
     }
     let mut buf = vec![0u8; 1484];
@@ -616,6 +634,7 @@ async fn send(ip: IpAddr, port: u16, hello: &[u8], limit: Duration) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     const HELLOS: &str = include_str!("jarm_reference_hellos.txt");
     const REPLIES: &str = include_str!("jarm_reference_replies.txt");

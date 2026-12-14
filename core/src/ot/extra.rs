@@ -80,7 +80,11 @@ pub(crate) fn parse_fins_controller_data(frame: &[u8]) -> Result<Fields, String>
 }
 
 /// `Ok(None)`: nothing listens on the port.
-pub(super) async fn fins(target: SocketAddr, log: &Arc<SentLog>) -> Result<Option<Fields>, String> {
+pub(super) async fn fins(
+    target: SocketAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Option<Fields>, String> {
     let ip = target.ip();
     if !ip.is_ipv4() {
         return Ok(None);
@@ -101,7 +105,7 @@ pub(super) async fn fins(target: SocketAddr, log: &Arc<SentLog>) -> Result<Optio
         _ => 1,
     };
     let request = FinsRequest::new(node, FinsCommand::ControllerDataRead);
-    match socket.send(&request).await {
+    match socket.send(&request, permit).await {
         Ok(_) => {}
         Err(e) if no_listener(&e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -162,13 +166,17 @@ pub(crate) fn parse_fox_hello(text: &[u8]) -> Result<Fields, String> {
     Ok(f)
 }
 
-pub(super) async fn fox(ip: IpAddr, log: &Arc<SentLog>) -> Result<Fields, String> {
+pub(super) async fn fox(
+    ip: IpAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = OtStream::connect((ip, 1911))
         .await
         .map_err(super::connect_error)?
         .with_log(log.clone());
     socket
-        .send(&FoxRequest::new(FoxMessage::Hello))
+        .send(&FoxRequest::new(FoxMessage::Hello), permit)
         .await
         .map_err(|e| e.to_string())?;
     // read until the end of the message (`};;`), the size limit or the identification timeout
@@ -214,13 +222,17 @@ pub(crate) fn parse_mqtt_connack(b: &[u8]) -> Result<Fields, String> {
     Ok(f)
 }
 
-pub(super) async fn mqtt(ip: IpAddr, log: &Arc<SentLog>) -> Result<Fields, String> {
+pub(super) async fn mqtt(
+    ip: IpAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = OtStream::connect((ip, 1883))
         .await
         .map_err(super::connect_error)?
         .with_log(log.clone());
     socket
-        .send(&MqttRequest::new(MqttPacket::Connect))
+        .send(&MqttRequest::new(MqttPacket::Connect), permit)
         .await
         .map_err(|e| e.to_string())?;
     let mut ack = [0u8; 4];
@@ -230,7 +242,9 @@ pub(super) async fn mqtt(ip: IpAddr, log: &Arc<SentLog>) -> Result<Fields, Strin
         .map_err(|e| e.to_string())?;
     let result = parse_mqtt_connack(&ack);
     // leave politely whatever the broker said
-    let _ = socket.send(&MqttRequest::new(MqttPacket::Disconnect)).await;
+    let _ = socket
+        .send(&MqttRequest::new(MqttPacket::Disconnect), permit)
+        .await;
     result
 }
 
@@ -347,7 +361,11 @@ pub(crate) fn parse_knx_description(b: &[u8]) -> Result<Fields, String> {
     Ok(f)
 }
 
-pub(super) async fn knx(target: SocketAddr, log: &Arc<SentLog>) -> Result<Option<Fields>, String> {
+pub(super) async fn knx(
+    target: SocketAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Option<Fields>, String> {
     let ip = target.ip();
     if !ip.is_ipv4() {
         return Ok(None);
@@ -363,7 +381,7 @@ pub(super) async fn knx(target: SocketAddr, log: &Arc<SentLog>) -> Result<Option
         .map_err(|e| e.to_string())?
         .with_log(log.clone());
     match socket
-        .send(&KnxRequest::new(KnxService::DescriptionRequest))
+        .send(&KnxRequest::new(KnxService::DescriptionRequest), permit)
         .await
     {
         Ok(_) => {}
@@ -453,19 +471,23 @@ async fn read_fins_tcp_frame(socket: &mut OtStream) -> Result<Vec<u8>, String> {
 /// FINS over TCP: the node address exchange, then one Controller Data Read to the node the
 /// server named. The connection is closed (dropped) as soon as the reply is read, so the
 /// controller's limited FINS/TCP connections are not held.
-pub(super) async fn fins_tcp(target: SocketAddr, log: &Arc<SentLog>) -> Result<Fields, String> {
+pub(super) async fn fins_tcp(
+    target: SocketAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = OtStream::connect(target)
         .await
         .map_err(super::connect_error)?
         .with_log(log.clone());
     socket
-        .send(&FinsTcpRequest::node_address())
+        .send(&FinsTcpRequest::node_address(), permit)
         .await
         .map_err(|e| e.to_string())?;
     let reply = read_fins_tcp_frame(&mut socket).await?;
     let (_client, server) = parse_fins_node_address(&reply)?;
     socket
-        .send(&FinsTcpRequest::controller_data_read(server))
+        .send(&FinsTcpRequest::controller_data_read(server), permit)
         .await
         .map_err(|e| e.to_string())?;
     let reply = read_fins_tcp_frame(&mut socket).await?;
@@ -510,13 +532,17 @@ pub(crate) fn parse_mc_cpu_model(b: &[u8]) -> Result<Fields, String> {
 }
 
 /// Reads the CPU model over the MC protocol, on the port the user named (`--melsec-port`).
-pub(super) async fn melsec(target: SocketAddr, log: &Arc<SentLog>) -> Result<Fields, String> {
+pub(super) async fn melsec(
+    target: SocketAddr,
+    log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<Fields, String> {
     let mut socket = OtStream::connect(target)
         .await
         .map_err(super::connect_error)?
         .with_log(log.clone());
     socket
-        .send(&McRequest::new(McCommand::CpuModelRead))
+        .send(&McRequest::new(McCommand::CpuModelRead), permit)
         .await
         .map_err(|e| e.to_string())?;
     let mut head = [0u8; 9];
@@ -618,6 +644,7 @@ pub(super) async fn dnp3(
     address: u16,
     master: u16,
     log: &Arc<SentLog>,
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
 ) -> Result<Fields, String> {
     let request = Dnp3Request::new(address, master, Dnp3Function::ReadClass0).ok_or(
         "the DNP3 outstation address must be a unicast address different from the master's",
@@ -626,7 +653,10 @@ pub(super) async fn dnp3(
         .await
         .map_err(super::connect_error)?
         .with_log(log.clone());
-    socket.send(&request).await.map_err(|e| e.to_string())?;
+    socket
+        .send(&request, permit)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -646,6 +676,39 @@ pub(super) async fn dnp3(
 pub(crate) mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, net::UdpSocket};
+
+    // Test-only shims: the protocol functions take a permit, and the shared test permit keeps the
+    // assertions about bytes readable.
+    async fn fins(
+        target: std::net::SocketAddr,
+        log: &std::sync::Arc<crate::sendlog::SentLog>,
+    ) -> Result<Option<super::Fields>, String> {
+        let permit = crate::ot::test_permit();
+        super::fins(target, log, &permit).await
+    }
+    async fn fins_tcp(
+        target: std::net::SocketAddr,
+        log: &std::sync::Arc<crate::sendlog::SentLog>,
+    ) -> Result<super::Fields, String> {
+        let permit = crate::ot::test_permit();
+        super::fins_tcp(target, log, &permit).await
+    }
+    async fn melsec(
+        target: std::net::SocketAddr,
+        log: &std::sync::Arc<crate::sendlog::SentLog>,
+    ) -> Result<super::Fields, String> {
+        let permit = crate::ot::test_permit();
+        super::melsec(target, log, &permit).await
+    }
+    async fn dnp3(
+        target: std::net::SocketAddr,
+        address: u16,
+        master: u16,
+        log: &std::sync::Arc<crate::sendlog::SentLog>,
+    ) -> Result<super::Fields, String> {
+        let permit = crate::ot::test_permit();
+        super::dnp3(target, address, master, log, &permit).await
+    }
 
     /// The Controller Data Read reply of `omron_test.pcap` (UDP frame, 106 bytes).
     pub(crate) const FINS_REPLY: &str = "c0000200630000c800ef050100004350314c2d454c323044522d440000002020202030312e3030000000000030312e3036000000000000000000000000000000000000000000000000010000000000000000000000000000000000010003000a172a1008000000000000";
@@ -1081,6 +1144,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn mqtt_sends_connect_and_disconnect_only() {
+        let permit = crate::ot::test_permit();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1107,7 +1171,7 @@ pub(crate) mod tests {
             .unwrap()
             .with_log(log.clone());
         socket
-            .send(&MqttRequest::new(MqttPacket::Connect))
+            .send(&MqttRequest::new(MqttPacket::Connect), &permit)
             .await
             .unwrap();
         let mut ack = [0u8; 4];
@@ -1117,7 +1181,7 @@ pub(crate) mod tests {
             "authentication required"
         );
         socket
-            .send(&MqttRequest::new(MqttPacket::Disconnect))
+            .send(&MqttRequest::new(MqttPacket::Disconnect), &permit)
             .await
             .unwrap();
         drop(socket);

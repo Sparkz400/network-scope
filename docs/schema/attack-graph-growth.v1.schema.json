@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:attack-graph-growth:v1",
+  "title": "Attack graph growth",
+  "description": "Output of graph SCAN --base OLD --format json: what the newer graph has that the older one did not, and what went away. Each side is one snapshot, so appeared means present now and absent then, not installed in between.",
+  "type": "object",
+  "required": [
+    "schema",
+    "base_scan",
+    "now_scan",
+    "nodes_added",
+    "nodes_removed",
+    "edges_added",
+    "edges_removed",
+    "new_tier0_paths",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/attack-graph-growth/v1"
+    },
+    "base_scan": {
+      "type": "integer"
+    },
+    "now_scan": {
+      "type": "integer"
+    },
+    "nodes_added": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "nodes_removed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "edges_added": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "edges_removed": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "new_tier0_paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "hazard",
+          "path"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "hazard": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "The path as node -> node -> node"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "edge": {
+      "type": "object",
+      "required": [
+        "from",
+        "to",
+        "kind",
+        "hazard",
+        "evidence"
+      ],
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "hazard": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
