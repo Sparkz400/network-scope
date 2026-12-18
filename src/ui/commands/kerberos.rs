@@ -7,14 +7,14 @@
 //! accounts and captures nothing. `--capture-hashes` (D6) is a separate, vault-only path that does
 //! not exist yet.
 use crate::{
+    auth,
     authority::{self, Elicit},
-    core::Gate,
     kerberos::{self, Verdict},
     policy::{self, Hazard},
     ui::{
         Ctx,
         args::{number, policy_from_options},
-        output,
+        guard, output,
     },
 };
 
@@ -62,6 +62,11 @@ fn asrep(ctx: &mut Ctx) -> Result<(), String> {
     if let Err(denial) = effective.allows(policy::Technique::KerberosAs) {
         return Err(denial.explain(policy::Technique::KerberosAs, effective.ceiling));
     }
+    // An AS-REQ is traffic to the KDC: check the host against the scope before any request. The
+    // guard runs before the vault work so a refusal leaves nothing behind either.
+    if !guard::enforce_hosts(ctx, &[kdc.ip().to_string()])? {
+        return Ok(());
+    }
     // D6: capture is opt-in, and a capture without an encrypted destination is refused up front.
     let capture = ctx.opts.contains_key("capture-hashes");
     let vault = match (capture, ctx.opts.get("vault")) {
@@ -101,7 +106,7 @@ fn asrep(ctx: &mut Ctx) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let limit = std::time::Duration::from_millis(
         number(&ctx.opts, "timeout", 3_000u64)?.clamp(100, 30_000),
@@ -228,6 +233,44 @@ fn parse_kdc(text: &str) -> Result<std::net::SocketAddr, String> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
+/// The preflight both directory commands run before an LDAP bind.
+///
+/// A credentialed bind is a credential guess, so it follows the same D7 rule as `auth-check`: the
+/// credential dial must allow `ldap-bind`, the operator must assert `--lockout-threshold` (the
+/// preflight refuses an unknown policy with the same message), and a threshold of 1 refuses the
+/// attempt outright because a single try can lock the account. An anonymous query sends no
+/// credential, so it needs no threshold; it only has to be a technique the selection allows (the
+/// credential dial does not apply to it).
+fn ldap_preflight(
+    ctx: &Ctx,
+    credentialed: bool,
+    effective: &policy::Effective,
+) -> Result<(), String> {
+    if credentialed {
+        let lockout = auth::lockout_from(
+            ctx.opts.get("lockout-threshold").map(String::as_str),
+            ctx.opts.get("lockout-window").map(String::as_str),
+        )?;
+        auth::preflight_credentialed(
+            lockout,
+            policy::Technique::LdapBind,
+            effective,
+            // One bind, and the preflight caps it at one below the lockout threshold.
+            1,
+            auth::SprayOptions {
+                per_account: 1,
+                total: 1,
+            },
+        )?;
+        return Ok(());
+    }
+    match effective.allows(policy::Technique::LdapBind) {
+        Err(policy::Denial::CredentialsRequired) => Ok(()),
+        Err(denial) => Err(denial.explain(policy::Technique::LdapBind, effective.ceiling)),
+        Ok(()) => Ok(()),
+    }
+}
+
 fn load_principals(ctx: &Ctx) -> Result<Vec<String>, String> {
     let mut out = vec![];
     if let Some(list) = ctx.opts.get("users") {
@@ -267,9 +310,6 @@ fn directory(ctx: &mut Ctx) -> Result<(), String> {
         ));
     }
     let effective = policy_from_options(&ctx.opts)?.resolve();
-    if let Err(denial) = effective.allows(policy::Technique::LdapBind) {
-        return Err(denial.explain(policy::Technique::LdapBind, effective.ceiling));
-    }
     let creds = match ctx.opts.get("user") {
         Some(user) => {
             let name = ctx
@@ -284,21 +324,31 @@ fn directory(ctx: &mut Ctx) -> Result<(), String> {
         }
         None => None,
     };
+    // A credentialed directory bind is a credential guess: it needs the lockout policy and the
+    // credential dial, exactly like `auth-check`. An anonymous query needs neither.
+    ldap_preflight(ctx, creds.is_some(), &effective)?;
+    // A directory search is traffic to the LDAP server: check the host before sending.
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&target.host))? {
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let limit = std::time::Duration::from_millis(
         number(&ctx.opts, "timeout", 10_000u64)?.clamp(100, 120_000),
     );
-    let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
+    let mut cx = authority::Cx::new(
+        &gate,
+        authority::Lease::for_explicit(&effective, policy::Technique::LdapBind),
+    );
     let permit = cx
         .authorize::<Elicit>(policy::Technique::LdapBind)
         .map_err(|d| d.explain())?;
     let credentials = creds.as_ref().map(|(user, secret)| (user.as_str(), secret));
-    let accounts = runtime
+    let (accounts, truncated) = runtime
         .block_on(kerberos::directory::query(
             &target,
             &base,
@@ -308,7 +358,7 @@ fn directory(ctx: &mut Ctx) -> Result<(), String> {
             &permit,
         ))
         .map_err(|e| format!("the directory search failed: {e}"))?;
-    let roast = kerberos::directory::analyse(&base, accounts);
+    let roast = kerberos::directory::analyse_with_limit(&base, accounts, truncated);
     if ctx.opts.get("format").map(String::as_str) == Some("json") {
         let doc = directory_document(&base, &roast)?;
         return output(&doc, &ctx.opts);
@@ -350,9 +400,6 @@ fn adcs(ctx: &mut Ctx) -> Result<(), String> {
         }
     };
     let effective = policy_from_options(&ctx.opts)?.resolve();
-    if let Err(denial) = effective.allows(policy::Technique::LdapBind) {
-        return Err(denial.explain(policy::Technique::LdapBind, effective.ceiling));
-    }
     let creds = match ctx.opts.get("user") {
         Some(user) => {
             let name = ctx
@@ -367,16 +414,25 @@ fn adcs(ctx: &mut Ctx) -> Result<(), String> {
         }
         None => None,
     };
+    // The same credentialed-LDAP rule as `kerberos directory`: a bind with a credential needs the
+    // lockout policy and the credential dial; an anonymous query needs neither.
+    ldap_preflight(ctx, creds.is_some(), &effective)?;
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&target.host))? {
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let limit = std::time::Duration::from_millis(
         number(&ctx.opts, "timeout", 10_000u64)?.clamp(100, 120_000),
     );
-    let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
+    let mut cx = authority::Cx::new(
+        &gate,
+        authority::Lease::for_explicit(&effective, policy::Technique::LdapBind),
+    );
     let permit = cx
         .authorize::<Elicit>(policy::Technique::LdapBind)
         .map_err(|d| d.explain())?;
@@ -478,6 +534,7 @@ fn directory_document(base: &str, roast: &kerberos::Roast) -> Result<String, Str
                 "inspected": roast.accounts.len(),
                 "asrep_roastable": asrep,
                 "kerberoastable": kerberoast,
+                "truncated": roast.truncated,
                 "captured_hashes": 0,
             })
         )?
@@ -529,7 +586,7 @@ mod tests {
     use super::{adcs_document, asrep_document, directory_document};
     use crate::{
         kerberos,
-        ui::{run, testutil::args},
+        ui::{ExitCode, run, testutil::args},
     };
 
     #[test]
@@ -587,8 +644,12 @@ mod tests {
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             if let Ok((_, peer)) = socket.recv_from(&mut buffer) {
-                // [APPLICATION 11] { SEQUENCE { [0] INTEGER 5 } } = an AS-REP.
-                let reply = [0x6b, 0x07, 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x05];
+                // A structurally valid AS-REP: [APPLICATION 11] { SEQUENCE { pvno, msg-type,
+                // [6] EncryptedData } }.
+                let reply = [
+                    0x6b, 0x15, 0x30, 0x13, 0xa0, 0x03, 0x02, 0x01, 0x05, 0xa1, 0x03, 0x02, 0x01,
+                    0x0b, 0xa6, 0x07, 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x12,
+                ];
                 let _ = socket.send_to(&reply, peer);
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -605,6 +666,8 @@ mod tests {
             "CORP.LOCAL",
             "--users",
             "alice",
+            "--scope",
+            "127.0.0.0/8",
             "--timeout",
             "1000",
             "--output",
@@ -708,6 +771,8 @@ mod tests {
             &format!("127.0.0.1:{}", addr.port()),
             "--base",
             "dc=corp,dc=local",
+            "--scope",
+            "127.0.0.0/8",
             "--timeout",
             "5000",
             "--output",
@@ -931,9 +996,12 @@ mod tests {
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             if let Ok((_, peer)) = socket.recv_from(&mut buffer) {
-                // [APPLICATION 11] { SEQUENCE { [0] INTEGER 5 } } plus a marker byte string.
-                let mut reply = vec![0x6b, 0x12, 0x30, 0x10, 0xa0, 0x03, 0x02, 0x01, 0x05];
-                reply.extend_from_slice(b"\xa3\x09SECRETMARKER");
+                // A valid AS-REP whose encrypted part carries a marker that must never be printed.
+                let mut reply = vec![
+                    0x6b, 0x20, 0x30, 0x1e, 0xa0, 0x03, 0x02, 0x01, 0x05, 0xa6, 0x17, 0x30, 0x15,
+                    0xa0, 0x03, 0x02, 0x01, 0x12, 0xa2, 0x0e, 0x04, 0x0c,
+                ];
+                reply.extend_from_slice(b"SECRETMARKER");
                 let _ = socket.send_to(&reply, peer);
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -958,6 +1026,8 @@ mod tests {
             vault.to_str().unwrap(),
             "--engagement",
             "ACME",
+            "--scope",
+            "127.0.0.0/8",
             "--timeout",
             "1000",
             "--output",
@@ -1000,5 +1070,184 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.contains("not a realm"), "{err}");
+    }
+
+    #[test]
+    fn a_credentialed_directory_query_needs_the_lockout_policy() {
+        // SAFETY: this test name is only read by this test.
+        unsafe { std::env::set_var("NS_TEST_DIR_PW", "x") };
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_DIR_PW",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("unknown"), "{err}");
+        assert!(err.contains("--lockout-threshold"), "{err}");
+    }
+
+    #[test]
+    fn a_directory_threshold_of_one_refuses_the_bind() {
+        unsafe { std::env::set_var("NS_TEST_DIR_PW", "x") };
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_DIR_PW",
+            "--lockout-threshold",
+            "1",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("single attempt"), "{err}");
+    }
+
+    #[test]
+    fn a_credentialed_adcs_query_needs_the_lockout_policy() {
+        unsafe { std::env::set_var("NS_TEST_DIR_PW", "x") };
+        let err = run(&args(&[
+            "kerberos",
+            "adcs",
+            "--ldap",
+            "127.0.0.1:1",
+            "--domain",
+            "corp.local",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_DIR_PW",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("unknown"), "{err}");
+        assert!(err.contains("--lockout-threshold"), "{err}");
+    }
+
+    #[test]
+    fn an_anonymous_directory_query_needs_no_threshold() {
+        // No --user: the query is anonymous, so the preflight does not apply. It must get as far as
+        // the connection (which fails on the closed port), not refuse for a missing threshold.
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--timeout",
+            "200",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("directory search failed"), "{err}");
+        assert!(!err.contains("lockout"), "{err}");
+    }
+
+    #[test]
+    fn an_anonymous_directory_query_is_not_blocked_by_the_credential_dial() {
+        // --no-credentials forbids sending a credential; an anonymous search sends none.
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--timeout",
+            "200",
+            "--no-credentials",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("directory search failed"), "{err}");
+        assert!(!err.contains("--no-credentials"), "{err}");
+    }
+
+    #[test]
+    fn the_credential_dial_refuses_a_credentialed_directory_query() {
+        unsafe { std::env::set_var("NS_TEST_DIR_PW", "x") };
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_DIR_PW",
+            "--lockout-threshold",
+            "5",
+            "--no-credentials",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("needs credentials"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_password_is_refused_before_a_directory_bind() {
+        unsafe { std::env::set_var("NS_TEST_EMPTY_DIR_PW", "") };
+        let err = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "127.0.0.1:1",
+            "--base",
+            "dc=corp,dc=local",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_EMPTY_DIR_PW",
+            "--lockout-threshold",
+            "5",
+            "--timeout",
+            "200",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("unauthenticated bind"), "{err}");
+    }
+
+    #[test]
+    fn a_public_directory_target_is_refused_by_the_scope_guard() {
+        let status = run(&args(&[
+            "kerberos",
+            "directory",
+            "--ldap",
+            "8.8.8.8",
+            "--base",
+            "dc=corp,dc=local",
+            "--scope",
+            "10.0.0.0/8",
+        ]))
+        .unwrap();
+        assert_eq!(status, ExitCode::Refused);
+    }
+
+    #[test]
+    fn a_public_kdc_is_refused_by_the_scope_guard() {
+        let status = run(&args(&[
+            "kerberos",
+            "asrep",
+            "--kdc",
+            "8.8.8.8",
+            "--realm",
+            "CORP.LOCAL",
+            "--users",
+            "alice",
+            "--scope",
+            "10.0.0.0/8",
+        ]))
+        .unwrap();
+        assert_eq!(status, ExitCode::Refused);
     }
 }

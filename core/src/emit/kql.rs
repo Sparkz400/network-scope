@@ -6,18 +6,23 @@
 //! table row. Table and column names differ per deployment (Sentinel, Defender XDR, a custom
 //! ingestion pipeline), so the query is written against the Zeek field names and says so in a
 //! comment instead of pretending one schema fits every sensor.
-use super::Emission;
+use super::{Emission, NameTarget, escape_for, probe_name};
 
 /// The KQL query for one emission.
 pub fn query(emission: &Emission) -> String {
     let name = super::sigma::signature_name(emission);
     let mut out = String::new();
+    // The comment carries the flattened name (one line: no newline can start a new query line).
     out.push_str(&format!(
         "// Network Scope probe {} — adjust the table name to your shipper.\n",
-        emission.probe
+        probe_name(&emission.probe)
     ));
     out.push_str("ZeekSignatures\n");
-    out.push_str(&format!("| where sig_id == \"{name}\"\n"));
+    // A KQL string is double-quoted: a quote inside is doubled.
+    out.push_str(&format!(
+        "| where sig_id == \"{}\"\n",
+        escape_for(&name, NameTarget::Kql)
+    ));
     if !emission.ports.is_empty() {
         let ports = emission
             .ports

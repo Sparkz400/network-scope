@@ -144,15 +144,17 @@ impl SensorProfile {
     ///
     /// This is the honest half of "detection debt": a payload probe is covered by a wire family
     /// only when that family is enabled; shipper families cover it only when the operator
-    /// actually ships the scanner's logs.
-    pub fn covers(&self, emission: &Emission) -> bool {
+    /// actually ships the scanner's logs. TLS visibility never grants coverage: it only *narrows*
+    /// it (a payload inside TLS is invisible to a sensor that sees only ciphertext, which
+    /// [`super::debt`] reports as a gap), so full visibility without a family covers nothing.
+    pub fn covers(&self, _emission: &Emission) -> bool {
         let wire = self.families.iter().any(|f| f.wire());
         let shipper = self.telemetry
             && self
                 .families
                 .iter()
                 .any(|f| matches!(f, Family::Sigma | Family::Kql));
-        wire || shipper || emission.has_content() && self.tls_visibility == TlsVisibility::Full
+        wire || shipper
     }
     /// A one-line description of the profile for reports and the CLI.
     pub fn describe(&self) -> String {
@@ -218,6 +220,35 @@ mod tests {
             expects_reply: true,
         };
         assert!(!profile.covers(&emission));
+    }
+
+    /// TLS visibility is not coverage: a sensor with no wire family and no shipper sees nothing,
+    /// however completely it could see a decrypted payload.
+    #[test]
+    fn full_tls_visibility_does_not_grant_coverage_on_its_own() {
+        let emission = Emission {
+            probe: "redis".into(),
+            transport: crate::emit::Transport::Tcp,
+            ports: vec![6379],
+            payload: b"INFO server\r\n".to_vec(),
+            expects_reply: true,
+        };
+        let mut profile = SensorProfile::lab();
+        profile.families.clear();
+        profile.telemetry = false;
+        profile.tls_visibility = TlsVisibility::Full;
+        assert!(!profile.covers(&emission), "visibility is not detection");
+        // A wire family covers it again; visibility only decides whether it can see the payload.
+        profile.families = vec![Family::Suricata];
+        assert!(profile.covers(&emission));
+        profile.tls_visibility = TlsVisibility::None;
+        assert!(profile.covers(&emission), "the family still sees the flow");
+        // A shipper covers it only when the logs are actually shipped.
+        profile.families = vec![Family::Sigma];
+        profile.telemetry = false;
+        assert!(!profile.covers(&emission));
+        profile.telemetry = true;
+        assert!(profile.covers(&emission));
     }
 
     #[test]

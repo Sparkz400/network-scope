@@ -41,21 +41,85 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
                     "--replay-check takes the targets from the stored scan; give none".into(),
                 );
             }
-            const OWN: [&str; 10] = [
+            // Every option that would change *what is sent*. A replay runs the settings the stored
+            // scan was made with, so a scope/policy/reporting option is fine and a scanning one is
+            // not: silently ignoring it (or half-applying it) would make the comparison a lie.
+            // The allowed set is the documented one: --scope, --scope-file, --yes-public,
+            // --allow-out-of-scope, --dry-run, --record, --db, output/format/quiet.
+            const OWN: [&str; 46] = [
+                // what is probed and how
                 "ports",
-                "fast",
-                "deep",
+                "top-ports",
+                "udp-ports",
+                "retries",
+                "timeout",
+                "rate",
+                "parallel",
+                "workers",
+                "interface",
+                "source-ip",
+                "source-mac",
+                "route",
+                "preset",
+                "profile",
+                // the detectors and extras the stored scan did or did not run
+                "protocols",
+                "probes",
                 "services",
                 "udp",
                 "os",
                 "ot",
-                "timeout",
-                "probes",
-                "top-ports",
+                "dns",
+                "trace",
+                "trace-method",
+                "trace-port",
+                "max-hops",
+                "jarm",
+                "favicon",
+                "syn",
+                "arp-sweep",
+                "adaptive-syn",
+                "adaptive-tcp",
+                "no-adaptive-tcp",
+                "no-backoff",
+                "early-stop",
+                "randomize",
+                "incremental",
+                "ipv6-discover",
+                "script",
+                // policy dials
+                "policy",
+                // credentials and the two OT requests that need an address the user gives
+                "snmp-community",
+                "snmp-community-env",
+                "snmp-version",
+                "snmp-v3",
+                "melsec-port",
+                "dnp3-address",
+                "dnp3-master",
+            ];
+            // The rest of the policy dials: a ceiling, and the technique selection.
+            const OWN_POLICY: [&str; 7] = [
+                "max-hazard",
+                "only",
+                "skip",
+                "credentials",
+                "no-credentials",
+                "oob",
+                "no-oob",
             ];
             if let Some(k) = OWN.iter().find(|k| opts.contains_key(**k)) {
                 return Err(format!(
-                    "--{k} cannot be combined with --replay-check: the settings of the stored scan are used"
+                    "--{k} cannot be combined with --replay-check: a replay runs the settings stored \
+                     with the scan (targets, ports, detectors, policy and route), so --{k} would not \
+                     be applied; drop --replay-check to use it on a new scan"
+                ));
+            }
+            if let Some(k) = OWN_POLICY.iter().find(|k| opts.contains_key(**k)) {
+                return Err(format!(
+                    "--{k} cannot be combined with --replay-check: a replay runs the policy stored \
+                     with the scan, so --{k} would not be applied; drop --replay-check to use it on \
+                     a new scan"
                 ));
             }
             let mut s = o.settings.clone();
@@ -961,6 +1025,122 @@ mod tests {
             a.extend(["--db", &db, "--scope", "127.0.0.0/8"]);
             assert!(run(&args(&a)).is_err(), "{bad:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A replay runs the stored scan's settings: every option that would change what is sent is
+    /// refused before anything starts, and the message says why.
+    #[test]
+    fn a_replay_refuses_the_options_that_would_change_what_is_sent() {
+        let (_listener, port) = http_listener();
+        let dir = std::env::temp_dir().join(format!("ns-replay-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("r.sqlite");
+        let db = db.to_str().unwrap().to_string();
+        run(&args(&[
+            "scan",
+            "127.0.0.1",
+            "--scope",
+            "127.0.0.0/8",
+            "--tcp-only",
+            "--fast",
+            "--ports",
+            &port,
+            "--db",
+            &db,
+            "--output",
+            dir.join("o.json").to_str().unwrap(),
+            "--quiet",
+        ]))
+        .unwrap();
+        let saved = store::list(std::path::Path::new(&db)).unwrap().len();
+        assert_eq!(saved, 1);
+        for extra in [
+            vec!["--policy", "strict"],
+            vec!["--max-hazard", "observe"],
+            vec!["--only", "http"],
+            vec!["--skip", "http"],
+            vec!["--no-credentials"],
+            vec!["--route", "socks5://127.0.0.1:1080"],
+            vec!["--protocols", "ssh"],
+            vec!["--profile", "fast"],
+            vec!["--preset", "full"],
+            vec!["--rate", "5"],
+            vec!["--retries", "0"],
+            vec!["--parallel", "4"],
+            vec!["--workers", "4"],
+            vec!["--timeout", "500"],
+            vec!["--interface", "eth0"],
+            vec!["--source-ip", "10.0.0.9"],
+            vec!["--source-mac", "AA:BB:CC:DD:EE:FF"],
+            vec!["--udp-ports", "53"],
+            vec!["--ports", "80"],
+            vec!["--top-ports", "10"],
+            vec!["--services"],
+            vec!["--udp"],
+            vec!["--os"],
+            vec!["--ot"],
+            vec!["--dns"],
+            vec!["--trace"],
+            vec!["--jarm"],
+            vec!["--favicon"],
+            vec!["--syn"],
+            vec!["--arp-sweep"],
+            vec!["--adaptive-syn"],
+            vec!["--no-adaptive-tcp"],
+            vec!["--no-backoff"],
+            vec!["--early-stop"],
+            vec!["--randomize"],
+            vec!["--incremental"],
+            vec!["--ipv6-discover"],
+            vec!["--script", "x.rhai"],
+            vec!["--snmp-community", "public"],
+            vec!["--melsec-port", "15007"],
+            vec!["--dnp3-address", "10"],
+        ] {
+            let mut a: Vec<&str> = vec![
+                "scan",
+                "--replay-check",
+                "1",
+                "--db",
+                &db,
+                "--scope",
+                "127.0.0.0/8",
+                "--quiet",
+            ];
+            a.extend(extra.iter().copied());
+            let err = run(&args(&a)).unwrap_err();
+            assert!(
+                err.contains("--replay-check") && err.contains("stored"),
+                "{extra:?} was not refused: {err}"
+            );
+        }
+        // The combined case: a policy dial and a route together, refused before the run starts.
+        let err = run(&args(&[
+            "scan",
+            "--replay-check",
+            "1",
+            "--policy",
+            "strict",
+            "--route",
+            "socks5://127.0.0.1:1080",
+            "--db",
+            &db,
+            "--scope",
+            "127.0.0.0/8",
+            "--quiet",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("--replay-check") && err.contains("stored"),
+            "{err}"
+        );
+        assert_eq!(
+            store::list(std::path::Path::new(&db)).unwrap().len(),
+            saved,
+            "a refused replay saved a scan"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

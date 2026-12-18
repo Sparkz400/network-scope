@@ -194,7 +194,9 @@ Scan options:
   --protocols LIST  Run the service detectors for these protocols only (e.g. http,tls,smb; the
                   default runs every detector). The filter matches a detector's name or its stem,
                   so http selects http-get; it never turns an identified service into silence, it
-                  only stops the further probes.
+                  only stops the further probes. It also reaches the scan extras that name a
+                  detector (jarm, favicon, dns, script, snmp, ot-identify), and the dry run plans
+                  exactly what the run would send. `--skip` is what switches a technique off.
   --cves FILE     Extra CVE/CPE rules, merged over data/cves.json by id; any command
   --feeds FILE    KEV/EPSS cache (default: feeds.json next to the user cves.json); any command
   --nvd FILE      NVD cache (default: nvd.json next to feeds.json); any command
@@ -223,7 +225,9 @@ Scan options:
   --dry-run       scan, monitor, trace, dcp, wol: print per host which packet types would be sent
                   (ports, UDP probe names, TLS/SMB, OT requests with function codes, ...) and send nothing;
                   history prune: say how many scans would be deleted and delete nothing;
-                  service install: print the service command line and install nothing
+                  service install: print the service command line and install nothing;
+                  vault close: list what would be sealed and shred nothing; web mutate: print the
+                  exact PUT/GET/DELETE plan and send nothing. Any other command refuses the flag.
   --record FILE.pcapng  scan: keep the payloads the scan sent and received (OT requests and replies, service
                   probes, HTTP) as pcapng. An application-level record, not a wire capture
   --record-wire   with --record: capture the real frames of the scan instead (Npcap/libpcap; --interface, or the
@@ -242,7 +246,9 @@ Scan options:
   --no-report     scan: save the scan and print no report (for very large scans; read it with export ID)
   --stream        scan: print each result as a JSON line the moment it is found (host-up, port-open,
                   host-done); the report then goes to --output only, not stdout
-  --sent-log      scan, trace, dcp: print the packets actually sent, by kind and detail (stderr)
+  --sent-log      scan, trace, dcp, ot-read, wol, auth-check, web, kerberos: print the packets
+                  actually sent, by kind and detail (stderr; the web/auth commands print it with
+                  their report)
   --no-backoff    Turn off the automatic back-off (per-device-type parallel limits and slowing or
                   pausing a host that resets connections; on by default, it only ever slows down)
   --arp-sweep     Fast ARP sweep through the capture interface (with --fast; needs Npcap)
@@ -319,10 +325,13 @@ Scan options:
                   retries; ctf is maximum rate for a lab you own; ot-safe forces Safe Mode and adds --ot
   --max-hazard HAZARD  Set the ceiling regardless of --policy: observe, elicit, traverse, mutate or
                   ot-read (ot-read is read-only and ranks with observe)
-  --only ID[,ID...]  Run only these techniques (see `policy list` for the ids)
-  --skip ID[,ID...]  Never run these techniques; a technique in both --only and --skip is refused
-  --credentials / --no-credentials  Allow or forbid authenticated read-only checks (preset default)
-  --oob / --no-oob  Allow or forbid the out-of-band listener (off unless the preset or this flag says so)
+  --only ID[,ID...]  Run only these techniques (see `policy list` for the ids). Enforced at the
+                  permit mint, so a filtered detector sends nothing even through a fallback path
+  --skip ID[,ID...]  Never run these techniques; a technique in both --only and --skip is refused.
+                  Also enforced at the permit mint, including for explicit commands (`wol --skip wol`)
+  --credentials / --no-credentials  Allow or forbid credentialed techniques (ldap-bind, smb-login,
+                  kerberos-as, snmp). `--no-credentials` refuses them before the first packet
+  --oob / --no-oob  Allow or forbid the out-of-band listener; `oob listen` refuses without it
   --cleanup always|on-failure|never  Clean-up policy for a mutating action (default always)
   --quiet         No progress messages on stderr (errors still print); any command
   --fail-on-findings  findings/diff only: exit 3 when a finding (diff: a new one) is at or
@@ -458,16 +467,20 @@ fn option_names(text: &str) -> Vec<&str> {
 /// Whether a line of an option description says the option is for `command`: the command word
 /// in the list in front of a colon (`scan, monitor: ...`, `history prune: ...`).
 fn names_command(line: &str, command: &str) -> bool {
-    let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-'));
-    line.match_indices(command).any(|(at, _)| {
-        let after = &line[at + command.len()..];
-        boundary(line[..at].chars().next_back())
-            && boundary(after.chars().next())
-            && after.split_once(':').is_some_and(|(list, _)| {
-                list.chars()
-                    .all(|c| c.is_ascii_lowercase() || " ,/-".contains(c))
-            })
-    })
+    // The list is everything before the FIRST colon, and the command must be one of its words.
+    // Looking for later colons instead made `(host:10.0.0.5)` read as "this is for host".
+    let Some((list, _)) = line.split_once(':') else {
+        return false;
+    };
+    let list = list.to_ascii_lowercase();
+    if !list
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " ,/-".contains(c))
+    {
+        return false;
+    }
+    list.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .any(|word| word == command)
 }
 
 /// An option description that says per command what the option does (`scan, monitor: ...;`,

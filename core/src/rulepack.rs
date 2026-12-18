@@ -140,6 +140,17 @@ pub fn verify(pack: &Pack) -> Verification {
     if pack.provenance.tool != current.tool {
         push("tool", pack.provenance.tool.clone(), current.tool.clone());
     }
+    // The stamp's own `combined` digest has to be the digest of the parts the pack carries. A pack
+    // whose rules or feeds were edited after it was written (or whose `combined` was) would
+    // otherwise compare a forged value with the rules in use and look reproducible.
+    let recomputed = combined_of(&pack.provenance);
+    if recomputed != pack.provenance.combined {
+        push(
+            "provenance combined (the pack's tool, rules and feeds do not recompute to it)",
+            pack.provenance.combined.clone(),
+            recomputed,
+        );
+    }
     for (what, a, b) in [
         ("rules", &pack.provenance.rules, &current.rules),
         ("feeds", &pack.provenance.feeds, &current.feeds),
@@ -170,6 +181,22 @@ pub fn verify(pack: &Pack) -> Verification {
         current_digest: current.combined.clone(),
         drift,
     }
+}
+
+/// The combined digest of a provenance stamp, computed from the stamp's own parts the way
+/// [`crate::provenance::Provenance::with`] does: the tool line, then every rule and feed entry.
+///
+/// [`Provenance::with`] always stamps the running engine's version, so a pack that names another
+/// version cannot be recomputed through it; this is the same format, applied to the pack's parts.
+fn combined_of(provenance: &Provenance) -> String {
+    let mut text = format!("{}\n", provenance.tool);
+    for (key, value) in &provenance.rules {
+        text.push_str(&format!("rules.{key}={value}\n"));
+    }
+    for (key, value) in &provenance.feeds {
+        text.push_str(&format!("feeds.{key}={value}\n"));
+    }
+    crate::provenance::hash(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -223,6 +250,42 @@ mod tests {
             check.drift
         );
         assert_eq!(check.lines().len(), check.drift.len());
+    }
+
+    /// The pack's `combined` digest is recomputed from the parts the pack carries: a tampered
+    /// value (or a tampered rule entry) is drift, not a pack that verifies.
+    #[test]
+    fn a_tampered_combined_digest_is_refused() {
+        let pack = create(empty_report());
+        // The untouched pack's stamp is internally consistent (also guards the format above).
+        assert_eq!(combined_of(&pack.provenance), pack.provenance.combined);
+        let mut tampered = pack.clone();
+        tampered.provenance.combined =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into();
+        let check = verify(&tampered);
+        assert!(!check.reproducible, "{check:?}");
+        let drift = check
+            .drift
+            .iter()
+            .find(|d| d.what.contains("combined"))
+            .unwrap_or_else(|| panic!("no combined drift: {:?}", check.drift));
+        assert!(
+            drift.now.starts_with("sha256:") && drift.now != tampered.provenance.combined,
+            "{drift:?}"
+        );
+        // The rules were edited after the stamp was computed: the parts no longer match it.
+        let mut edited = pack.clone();
+        edited
+            .provenance
+            .rules
+            .insert("probes.json".into(), crate::provenance::hash(b"edited"));
+        let check = verify(&edited);
+        assert!(!check.reproducible, "{check:?}");
+        assert!(
+            check.drift.iter().any(|d| d.what.contains("combined")),
+            "{:?}",
+            check.drift
+        );
     }
 
     #[test]

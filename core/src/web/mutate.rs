@@ -120,18 +120,19 @@ impl Report {
     pub fn text(&self) -> String {
         let mut out = format!(
             "HTTP write against {} (file {})\n\n",
-            self.target, self.file
+            shown(&self.target, 400),
+            shown(&self.file, 400)
         );
         for step in &self.steps {
             out.push_str(&format!(
                 "  {} {} -> {}{}\n    {}\n",
-                step.action,
-                step.url,
+                shown(&step.action, 32),
+                shown(&step.url, 400),
                 step.status
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "no answer".into()),
                 if step.ok { "" } else { " (failed)" },
-                step.detail
+                shown(&step.detail, 400)
             ));
         }
         out.push_str(&format!(
@@ -150,6 +151,18 @@ impl Report {
     }
 }
 
+/// One value for the text report: capped, then escaped.
+///
+/// The step details carry a status line the server wrote (`reason`) and error text built from what it
+/// sent, so they are device text: escaped, they cannot paint the terminal or forge a report line.
+fn shown(raw: &str, max: usize) -> String {
+    let mut out: String = raw.chars().take(max).collect();
+    if raw.chars().count() > max {
+        out.push('…');
+    }
+    crate::text::escape(&out)
+}
+
 /// The URL a generated file is written to, beside the target.
 pub fn file_url(target: &Url, token: &str) -> Url {
     let mut file = target.clone();
@@ -162,13 +175,21 @@ pub fn file_url(target: &Url, token: &str) -> Url {
     file
 }
 
-fn token() -> String {
+/// A fresh marker token, or an error when the system randomness is unavailable.
+///
+/// A guessable name would let a third party pre-create the file (so the read-back "proves" nothing)
+/// or find it before cleanup; a predictable fallback is worse than refusing the write.
+fn token() -> Result<String, String> {
     use ring::rand::SecureRandom;
-    let mut bytes = [0u8; 6];
+    let mut bytes = [0u8; 8];
     if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-        return "000000000000".into();
+        return Err(
+            "the system randomness is unavailable, so the write cannot use an \
+                    unpredictable file name; nothing was sent"
+                .into(),
+        );
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Runs the write, read-back and cleanup lifecycle.
@@ -178,8 +199,8 @@ pub async fn run(
     client: &mut Client,
     gate: &Gate,
     permit: &Permit<'_, Mutate>,
-) -> Report {
-    let file = file_url(target, &token());
+) -> Result<Report, String> {
+    let file = file_url(target, &token()?);
     let mut report = Report {
         target: target.to_string(),
         file: file.to_string(),
@@ -202,7 +223,7 @@ pub async fn run(
                 detail: "planned, not sent (--dry-run)".into(),
             });
         }
-        return report;
+        return Ok(report);
     }
     // 1. Write.
     let mut put = Request::get(file.clone());
@@ -218,9 +239,15 @@ pub async fn run(
                 url: file.to_string(),
                 status: None,
                 ok: false,
-                detail: format!("the request failed: {e}"),
+                detail: format!("the request failed: {e}; whether the file was created is unknown"),
             });
-            return report;
+            // The write may or may not have happened, so "nothing was written" is not something this
+            // run can say: clean up unless the policy forbids it, and report what the cleanup saw.
+            report.cleanup = match config.cleanup {
+                Cleanup::Never => CleanupOutcome::NotAttempted,
+                _ => cleanup(&file, client, gate, permit, &mut report).await,
+            };
+            return Ok(report);
         }
     };
     let write_ok = matches!(written.status, 200..=299);
@@ -228,14 +255,24 @@ pub async fn run(
         .steps
         .push(step("PUT", &file, &written, write_ok, "write"));
     if !write_ok {
-        return report;
+        // A refused write created nothing, so there is nothing to clean up.
+        return Ok(report);
     }
     // 2. Read back.
-    let read = match client
+    // The write already succeeded: a read-back that *errors* does not undo it, and it must not skip
+    // the cleanup below.
+    let read_ok = match client
         .fetch(&Request::get(file.clone()), gate, permit)
         .await
     {
-        Ok(response) => response,
+        Ok(read) => {
+            let read_ok =
+                read.is_success() && String::from_utf8_lossy(&read.body).contains(&config.marker);
+            report
+                .steps
+                .push(step("GET", &file, &read, read_ok, "read-back"));
+            read_ok
+        }
         Err(e) => {
             report.steps.push(Step {
                 action: "GET".into(),
@@ -244,13 +281,9 @@ pub async fn run(
                 ok: false,
                 detail: format!("the read-back failed: {e}"),
             });
-            return report;
+            false
         }
     };
-    let read_ok = read.is_success() && String::from_utf8_lossy(&read.body).contains(&config.marker);
-    report
-        .steps
-        .push(step("GET", &file, &read, read_ok, "read-back"));
     report.round_trip = read_ok;
     // 3. Clean up, unless the policy says not to. `OnFailure` only cleans up after a failure, and
     // the write succeeded here.
@@ -261,19 +294,36 @@ pub async fn run(
     };
     if !should_clean {
         report.cleanup = CleanupOutcome::NotAttempted;
-        return report;
+        return Ok(report);
     }
+    report.cleanup = cleanup(&file, client, gate, permit, &mut report).await;
+    Ok(report)
+}
+
+/// Deletes the file written above and verifies the removal.
+///
+/// `Deleted` needs the follow-up read to say 404 or 410; any other answer is *inconclusive*, not
+/// "gone" — a 401, a 403, a 500 or a redirect do not confirm that this run's file was removed.
+async fn cleanup(
+    file: &Url,
+    client: &mut Client,
+    gate: &Gate,
+    permit: &Permit<'_, Mutate>,
+    report: &mut Report,
+) -> CleanupOutcome {
     let mut delete = Request::get(file.clone());
     delete.method = "DELETE".into();
     match client.fetch(&delete, gate, permit).await {
         Ok(response) => {
             let deleted = matches!(response.status, 200..=299);
+            // 404/410 mean there is nothing there to remove, which is the state cleanup wants; the
+            // follow-up read below still has to confirm it.
+            let removed = deleted || matches!(response.status, 404 | 410);
             report
                 .steps
-                .push(step("DELETE", &file, &response, deleted, "cleanup"));
-            if !deleted {
-                report.cleanup = CleanupOutcome::StillPresent;
-                return report;
+                .push(step("DELETE", file, &response, removed, "cleanup"));
+            if !removed {
+                return CleanupOutcome::StillPresent;
             }
         }
         Err(e) => {
@@ -284,8 +334,7 @@ pub async fn run(
                 ok: false,
                 detail: format!("the cleanup request failed: {e}"),
             });
-            report.cleanup = CleanupOutcome::StillPresent;
-            return report;
+            return CleanupOutcome::StillPresent;
         }
     }
     // 4. Confirm it is gone.
@@ -294,19 +343,29 @@ pub async fn run(
         .await
     {
         Ok(response) => {
-            let gone = !response.is_success();
+            // Only a 404 (or 410) says "this path does not serve the file any more". A 401, 403, 500
+            // or 3xx is the server refusing to answer the question, which proves nothing.
+            let gone = matches!(response.status, 404 | 410);
             report.steps.push(Step {
                 action: "GET".into(),
                 url: file.to_string(),
                 status: Some(response.status),
                 ok: gone,
-                detail: "follow-up read after the delete".into(),
+                detail: if gone {
+                    "follow-up read after the delete: the file is gone".into()
+                } else {
+                    format!(
+                        "follow-up read after the delete answered {}: the check is inconclusive, \
+                         so the delete is not confirmed",
+                        response.status
+                    )
+                },
             });
-            report.cleanup = if gone {
+            if gone {
                 CleanupOutcome::Deleted
             } else {
                 CleanupOutcome::StillPresent
-            };
+            }
         }
         Err(e) => {
             report.steps.push(Step {
@@ -317,10 +376,9 @@ pub async fn run(
                 detail: format!("the follow-up read failed: {e}"),
             });
             // The delete was accepted but cannot be confirmed; saying "deleted" would be a guess.
-            report.cleanup = CleanupOutcome::StillPresent;
+            CleanupOutcome::StillPresent
         }
     }
-    report
 }
 
 fn step(action: &str, file: &Url, response: &Response, ok: bool, detail: &str) -> Step {
@@ -437,7 +495,8 @@ mod tests {
             &gate,
             &permit(&mut cx),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(report.round_trip, "{report:?}");
         assert_eq!(report.cleanup, CleanupOutcome::Deleted, "{report:?}");
         assert!(report.cleanup.is_clean());
@@ -485,7 +544,8 @@ mod tests {
             &gate,
             &permit(&mut cx),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(!report.round_trip);
         assert_eq!(report.cleanup, CleanupOutcome::NotNeeded);
         assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
@@ -510,7 +570,8 @@ mod tests {
             &gate,
             &permit(&mut cx),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(report.round_trip);
         assert_eq!(report.cleanup, CleanupOutcome::NotAttempted);
         assert!(!report.cleanup.is_clean());
@@ -541,11 +602,194 @@ mod tests {
             &gate,
             &permit(&mut cx),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(report.steps.iter().all(|s| s.status.is_none()));
         assert!(report.steps.iter().all(|s| s.detail.contains("--dry-run")));
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         assert_eq!(report.cleanup, CleanupOutcome::NotNeeded);
+    }
+
+    /// A scripted server: one answer per connection, in order. An empty answer drops the connection
+    /// without replying, which is a transport error for the client.
+    async fn script(
+        responses: Vec<&'static str>,
+        accepted: Arc<AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut remaining = std::collections::VecDeque::from(responses);
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let Some(response) = remaining.pop_front() else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await;
+                if !response.is_empty() {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+        addr
+    }
+
+    /// A server that accepts the write and the delete, but whose follow-up read answers `status`.
+    async fn undeletable(status: &'static str) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut gets = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 8192];
+                let n = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+                let method = request.split_whitespace().next().unwrap_or("").to_string();
+                let response = match method.as_str() {
+                    "PUT" => "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_string(),
+                    "DELETE" => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_string(),
+                    "GET" => {
+                        gets += 1;
+                        if gets == 1 {
+                            // The read-back: the marker is there.
+                            "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nns-mutate-marker"
+                                .to_string()
+                        } else {
+                            // The follow-up read: the server will not say it is gone.
+                            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n")
+                        }
+                    }
+                    _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_back_still_cleans_up() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let addr = script(
+            vec![
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+                // The read-back connection dies without an answer.
+                "",
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            ],
+            counter.clone(),
+        )
+        .await;
+        let gate = gate();
+        let policy = lab();
+        let mut cx = Cx::new(&gate, Lease::unbounded(&policy.resolve()));
+        let report = run(
+            &target(addr),
+            &Config::default(),
+            &mut client().await,
+            &gate,
+            &permit(&mut cx),
+        )
+        .await
+        .unwrap();
+        assert!(!report.round_trip);
+        assert_eq!(
+            report.cleanup,
+            CleanupOutcome::Deleted,
+            "a write that succeeded is cleaned up even when the read-back failed: {report:?}"
+        );
+        assert!(report.cleanup.is_clean());
+        let actions: Vec<&str> = report.steps.iter().map(|s| s.action.as_str()).collect();
+        assert_eq!(actions, vec!["PUT", "GET", "DELETE", "GET"], "{actions:?}");
+        assert!(
+            report.steps[1].detail.contains("read-back failed"),
+            "the failure is reported, not hidden: {:?}",
+            report.steps[1]
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_read_that_is_not_gone_does_not_confirm_the_delete() {
+        for status in [
+            "401 Unauthorized",
+            "403 Forbidden",
+            "500 Internal Server Error",
+            "302 Found",
+        ] {
+            let addr = undeletable(status).await;
+            let gate = gate();
+            let policy = lab();
+            let mut cx = Cx::new(&gate, Lease::unbounded(&policy.resolve()));
+            let report = run(
+                &target(addr),
+                &Config::default(),
+                &mut client().await,
+                &gate,
+                &permit(&mut cx),
+            )
+            .await
+            .unwrap();
+            assert!(report.round_trip, "{status}: {report:?}");
+            assert_eq!(
+                report.cleanup,
+                CleanupOutcome::StillPresent,
+                "{status} is not proof that the file is gone: {report:?}"
+            );
+            assert!(!report.cleanup.is_clean());
+            let last = report.steps.last().unwrap();
+            assert_eq!(last.action, "GET");
+            assert!(!last.ok, "{last:?}");
+            assert!(
+                last.detail.contains("inconclusive"),
+                "{status}: the detail must say the check was inconclusive: {last:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_dies_on_the_wire_is_cleaned_up_and_reported_as_unknown() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let addr = script(
+            vec![
+                // The PUT connection dies before answering: the write may or may not have happened.
+                "",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            ],
+            counter.clone(),
+        )
+        .await;
+        let gate = gate();
+        let policy = lab();
+        let mut cx = Cx::new(&gate, Lease::unbounded(&policy.resolve()));
+        let report = run(
+            &target(addr),
+            &Config::default(),
+            &mut client().await,
+            &gate,
+            &permit(&mut cx),
+        )
+        .await
+        .unwrap();
+        assert!(!report.round_trip);
+        assert!(
+            report.steps[0].detail.contains("unknown"),
+            "the report must not claim nothing was written: {:?}",
+            report.steps[0]
+        );
+        assert_eq!(
+            report.cleanup,
+            CleanupOutcome::Deleted,
+            "the cleanup ran and found nothing there: {report:?}"
+        );
+        let actions: Vec<&str> = report.steps.iter().map(|s| s.action.as_str()).collect();
+        assert_eq!(actions, vec!["PUT", "DELETE", "GET"], "{actions:?}");
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
     }
 
     #[test]

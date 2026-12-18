@@ -58,6 +58,7 @@
 //! past it is refused with [`Denial::BudgetExhausted`].
 use crate::policy::{Effective, Hazard, Technique};
 use crate::sendlog::PacketKind;
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 mod sealed {
@@ -116,6 +117,12 @@ pub enum Denial {
         technique: Technique,
         ceiling: Hazard,
     },
+    /// `--skip` named the technique.
+    Skipped { technique: Technique },
+    /// `--only` did not name the technique.
+    NotSelected { technique: Technique },
+    /// The technique needs a credential and the run's policy forbids credentials.
+    CredentialsRequired { technique: Technique },
     /// The caller asked for a class the technique does not have.
     WrongClass {
         technique: Technique,
@@ -132,6 +139,9 @@ impl Denial {
     pub const fn id(self) -> &'static str {
         match self {
             Self::AboveCeiling { .. } => "above-ceiling",
+            Self::Skipped { .. } => "skipped",
+            Self::NotSelected { .. } => "not-selected",
+            Self::CredentialsRequired { .. } => "credentials-required",
             Self::WrongClass { .. } => "wrong-class",
             Self::BudgetExhausted { .. } => "budget-exhausted",
             Self::Expired => "lease-expired",
@@ -146,6 +156,17 @@ impl Denial {
                 technique.hazard().id(),
                 ceiling.id(),
                 technique.hazard().id()
+            ),
+            Self::Skipped { technique } => {
+                format!("{} is listed in --skip", technique.id())
+            }
+            Self::NotSelected { technique } => {
+                format!("{} is not listed in --only", technique.id())
+            }
+            Self::CredentialsRequired { technique } => format!(
+                "{} sends a credential and --no-credentials is in force; allow them with \
+                 --credentials (or a preset that does)",
+                technique.id()
             ),
             Self::WrongClass {
                 technique,
@@ -173,6 +194,43 @@ impl std::fmt::Display for Denial {
 
 impl std::error::Error for Denial {}
 
+/// The policy selection a lease carries: the run's `--only`/`--skip` and the credential dial.
+///
+/// The ceiling alone is not the policy. Without this, a permit minted under `--skip http` looked
+/// exactly like one minted under the default, so a sender could emit a technique the operator had
+/// switched off. Every constructor that receives an [`Effective`] fills this in, so the mint
+/// refuses a skipped, unselected or credential-bearing technique before any bytes move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub only: BTreeSet<Technique>,
+    pub skip: BTreeSet<Technique>,
+    pub credentials: bool,
+}
+
+impl Selection {
+    /// The selection the resolved policy states.
+    pub fn of(effective: &Effective) -> Self {
+        Self {
+            only: effective.only.clone(),
+            skip: effective.skip.clone(),
+            credentials: effective.credentials,
+        }
+    }
+    /// Whether one technique may be minted from a lease carrying this selection.
+    pub fn allows(&self, technique: Technique) -> Result<(), Denial> {
+        if self.skip.contains(&technique) {
+            return Err(Denial::Skipped { technique });
+        }
+        if !self.only.is_empty() && !self.only.contains(&technique) {
+            return Err(Denial::NotSelected { technique });
+        }
+        if technique.needs_credentials() && !self.credentials {
+            return Err(Denial::CredentialsRequired { technique });
+        }
+        Ok(())
+    }
+}
+
 /// What a session may do: a ceiling, a packet budget, and a label for the record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
@@ -182,6 +240,9 @@ pub struct Lease {
     pub packets: u64,
     /// A short description for the ledger and the report.
     pub label: String,
+    /// The technique selection the run's policy states. `None` allows every technique and is only
+    /// for the internal helpers that have no policy of their own (an explicit one-shot send).
+    pub selection: Option<Selection>,
 }
 
 impl Lease {
@@ -192,6 +253,7 @@ impl Lease {
             ceiling: effective.ceiling,
             packets: u64::MAX,
             label: format!("policy {}", effective.preset.id()),
+            selection: Some(Selection::of(effective)),
         }
     }
     /// A lease with a hard packet budget (an attended engagement).
@@ -200,6 +262,7 @@ impl Lease {
             ceiling: effective.ceiling,
             packets,
             label: format!("policy {}, {packets} packets", effective.preset.id()),
+            selection: Some(Selection::of(effective)),
         }
     }
     /// An unbounded lease for exactly one explicitly named technique, with no policy attached. Used
@@ -209,6 +272,7 @@ impl Lease {
             ceiling: technique.hazard(),
             packets: u64::MAX,
             label: format!("explicit {}", technique.id()),
+            selection: None,
         }
     }
     /// The lease of a command the user typed (`wol`, `dcp`, `ot-read`). The ceiling is raised to
@@ -221,6 +285,14 @@ impl Lease {
         if effective.ceiling.rank() > hazard.rank() {
             lease.ceiling = effective.ceiling;
         }
+        // An explicit command is its own consent for the ceiling and for the credential dial; a
+        // deliberate `--skip` still refuses, because the operator contradicted themselves and the
+        // answer has to be visible instead of silent.
+        lease.selection = Some(Selection {
+            only: BTreeSet::new(),
+            skip: effective.skip.clone(),
+            credentials: true,
+        });
         lease
     }
 }
@@ -259,6 +331,9 @@ impl<'a> Cx<'a> {
                 asked: C::HAZARD,
                 is: hazard,
             });
+        }
+        if let Some(selection) = &self.lease.selection {
+            selection.allows(technique)?;
         }
         if hazard.rank() > self.lease.ceiling.rank() {
             return Err(Denial::AboveCeiling {
@@ -524,5 +599,72 @@ mod tests {
             Some(PacketKind::OtRequest)
         );
         assert_eq!(packet_kind(Technique::Script), None);
+    }
+
+    #[test]
+    fn a_skipped_technique_cannot_be_minted() {
+        let gate = crate::core::Gate::unlimited();
+        let effective = Policy {
+            skip: vec![Technique::Http],
+            ..Default::default()
+        }
+        .resolve();
+        let mut cx = Cx::new(&gate, Lease::unbounded(&effective));
+        assert_eq!(
+            cx.authorize::<Observe>(Technique::Http).err(),
+            Some(Denial::Skipped {
+                technique: Technique::Http
+            })
+        );
+        // A skip also refuses an explicit command: `wol --skip wol` is a contradiction, not a
+        // silent success.
+        let explicit = Policy {
+            skip: vec![Technique::Wol],
+            ..Default::default()
+        }
+        .resolve();
+        let lease = Lease::for_explicit(&explicit, Technique::Wol);
+        let mut cx = Cx::new(&gate, lease);
+        let denial = cx.authorize::<Mutate>(Technique::Wol).unwrap_err();
+        assert!(denial.explain().contains("--skip"), "{denial:?}");
+    }
+
+    #[test]
+    fn only_refuses_the_techniques_it_does_not_name() {
+        let gate = crate::core::Gate::unlimited();
+        let effective = Policy {
+            only: vec![Technique::Http],
+            ..Default::default()
+        }
+        .resolve();
+        let mut cx = Cx::new(&gate, Lease::unbounded(&effective));
+        assert!(cx.authorize::<Observe>(Technique::Http).is_ok());
+        assert_eq!(
+            cx.authorize::<Observe>(Technique::Tls).err(),
+            Some(Denial::NotSelected {
+                technique: Technique::Tls
+            })
+        );
+    }
+
+    #[test]
+    fn the_credential_dial_is_checked_at_the_mint() {
+        let gate = crate::core::Gate::unlimited();
+        let effective = Policy {
+            credentials: Some(false),
+            ..Default::default()
+        }
+        .resolve();
+        let mut cx = Cx::new(&gate, Lease::unbounded(&effective));
+        let denial = cx.authorize::<Elicit>(Technique::LdapBind).unwrap_err();
+        assert_eq!(
+            denial,
+            Denial::CredentialsRequired {
+                technique: Technique::LdapBind
+            }
+        );
+        assert!(denial.explain().contains("--credentials"));
+        // A non-credentialed technique is unaffected.
+        assert!(cx.authorize::<Observe>(Technique::TcpConnect).is_ok());
     }
 }

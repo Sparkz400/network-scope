@@ -18,7 +18,7 @@
 //! forms with their field names and kinds, and errors. Nothing is executed and nothing is submitted.
 use super::{
     client::{Client, Request},
-    url::{Scheme, Url},
+    url::{Scheme, Url, normalize_path},
 };
 use crate::authority::{Observe, Permit};
 use crate::core::Gate;
@@ -100,25 +100,25 @@ impl Crawl {
     pub fn text(&self) -> String {
         let mut out = format!(
             "Crawl of {}: {} page(s), {} link(s), {} form(s)\n",
-            self.start,
+            shown(&self.start.to_string(), 400),
             self.pages.len(),
             self.links.len(),
             self.forms.len()
         );
         if let Some(reason) = &self.stopped {
-            out.push_str(&format!("  stopped: {reason}\n"));
+            out.push_str(&format!("  stopped: {}\n", shown(reason, 400)));
         }
         out.push('\n');
         for page in &self.pages {
             out.push_str(&format!(
                 "  {} [{}] {} bytes {} ms{}{}\n",
-                page.url,
+                shown(&page.url.to_string(), 400),
                 page.status,
                 page.bytes,
                 page.elapsed_ms,
                 page.title
                     .as_ref()
-                    .map(|t| format!(" — {t}"))
+                    .map(|t| format!(" — {}", shown(t, 200)))
                     .unwrap_or_default(),
                 if page.links + page.forms > 0 {
                     format!(" ({} links, {} forms)", page.links, page.forms)
@@ -132,11 +132,11 @@ impl Crawl {
             for form in &self.forms {
                 out.push_str(&format!(
                     "  {} {} [{}]\n",
-                    form.method,
-                    form.action,
+                    shown(&form.method, 32),
+                    shown(&form.action.to_string(), 400),
                     form.fields
                         .iter()
-                        .map(|f| format!("{}:{}", f.name, f.kind))
+                        .map(|f| format!("{}:{}", shown(&f.name, 64), shown(&f.kind, 64)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -146,17 +146,31 @@ impl Crawl {
             out.push_str(&format!(
                 "\n{} path(s) skipped by robots.txt: {}\n",
                 self.disallowed.len(),
-                self.disallowed.join(", ")
+                self.disallowed
+                    .iter()
+                    .map(|path| shown(path, 400))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         if !self.errors.is_empty() {
             out.push_str("\nerrors:\n");
             for (url, reason) in &self.errors {
-                out.push_str(&format!("  {url}: {reason}\n"));
+                out.push_str(&format!("  {}: {}\n", shown(url, 400), shown(reason, 400)));
             }
         }
         out
     }
+}
+
+/// One value for the text report: capped, then escaped, so a hostile page cannot paint the terminal
+/// or forge a report line. JSON output uses the raw value: it is data, not a terminal sink.
+fn shown(raw: &str, max: usize) -> String {
+    let mut out: String = raw.chars().take(max).collect();
+    if raw.chars().count() > max {
+        out.push('…');
+    }
+    crate::text::escape(&out)
 }
 
 fn link_regex() -> &'static regex::Regex {
@@ -311,8 +325,13 @@ pub fn robots_disallow(robots: &str) -> Vec<String> {
 }
 
 /// True when `path` is disallowed by one of the prefixes.
+///
+/// The path is normalised first (dot segments resolved and any query dropped), because
+/// `/public/../private/x` is `/private/x` on the wire and must not be matched as if it were under
+/// `/public`.
 pub fn robots_allows(disallow: &[String], path: &str) -> bool {
-    let path = if path.is_empty() { "/" } else { path };
+    let path = path.split('?').next().unwrap_or(path);
+    let path = normalize_path(if path.is_empty() { "/" } else { path });
     !disallow.iter().any(|prefix| {
         if let Some((head, _)) = prefix.split_once('*') {
             path.starts_with(head)
@@ -322,8 +341,85 @@ pub fn robots_allows(disallow: &[String], path: &str) -> bool {
     })
 }
 
+/// Same origin means the same scheme, host and port: `http://h/` and `https://h/` are two origins.
 fn same_origin(a: &Url, b: &Url) -> bool {
-    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+    a.scheme == b.scheme && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
+/// The most distinct links one crawl records.
+pub const MAX_LINKS: usize = 100_000;
+
+/// The distinct links and forms of a crawl.
+///
+/// Membership lives in `BTreeSet`s and the vectors keep discovery order, so a page with thousands of
+/// links cannot turn the crawl into a quadratic `Vec::contains` scan.
+struct Collector {
+    limit: usize,
+    seen: BTreeSet<String>,
+    links: Vec<Url>,
+    external: BTreeSet<String>,
+    forms: Vec<Form>,
+    seen_forms: BTreeSet<String>,
+}
+
+impl Collector {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            seen: BTreeSet::new(),
+            links: vec![],
+            external: BTreeSet::new(),
+            forms: vec![],
+            seen_forms: BTreeSet::new(),
+        }
+    }
+
+    /// Records one link. `false` means the link cap is full and the caller should stop the crawl.
+    fn link(&mut self, link: Url, internal: bool) -> bool {
+        let key = link.to_string();
+        if self.seen.contains(&key) {
+            return true;
+        }
+        if self.seen.len() >= self.limit {
+            return false;
+        }
+        self.seen.insert(key.clone());
+        if internal {
+            self.links.push(link);
+        } else {
+            // External links are appended after the internal ones, so the report reads in discovery
+            // order while still naming every host the page pointed at.
+            self.external.insert(key);
+        }
+        true
+    }
+
+    fn form(&mut self, form: Form) {
+        if self.seen_forms.insert(form_key(&form)) {
+            self.forms.push(form);
+        }
+    }
+
+    /// Appends the external links after the internal ones and returns what was collected.
+    fn finish(mut self) -> (Vec<Url>, Vec<Form>, bool) {
+        for key in std::mem::take(&mut self.external) {
+            if let Ok(url) = Url::parse(&key) {
+                self.links.push(url);
+            }
+        }
+        let capped = self.seen.len() >= self.limit;
+        (self.links, self.forms, capped)
+    }
+}
+
+/// The identity of a form for de-duplication: same action, method and fields.
+fn form_key(form: &Form) -> String {
+    let fields: Vec<String> = form
+        .fields
+        .iter()
+        .map(|field| format!("{}:{}", field.name, field.kind))
+        .collect();
+    format!("{} {} [{}]", form.method, form.action, fields.join(","))
 }
 
 /// Crawls from `start`: breadth-first, same origin, bounded.
@@ -375,8 +471,8 @@ pub async fn crawl(
     let mut bytes = 0usize;
     frontier.push_back((start.clone(), 0));
     seen.insert(start.to_string(), 0);
-    let mut external: BTreeSet<String> = BTreeSet::new();
-    while let Some((url, depth)) = frontier.pop_front() {
+    let mut collected = Collector::new(MAX_LINKS);
+    'crawl: while let Some((url, depth)) = frontier.pop_front() {
         if crawl.pages.len() >= config.max_pages {
             crawl.stopped = Some(format!("the page cap ({}) was reached", config.max_pages));
             break;
@@ -388,7 +484,7 @@ pub async fn crawl(
             ));
             break;
         }
-        if !robots_allows(&disallow, &url.request_target()) {
+        if !robots_allows(&disallow, &url.path) {
             crawl.disallowed.push(url.to_string());
             continue;
         }
@@ -418,16 +514,15 @@ pub async fn crawl(
                     forms: forms.len(),
                 });
                 for form in forms {
-                    if !crawl.forms.contains(&form) {
-                        crawl.forms.push(form);
-                    }
+                    collected.form(form);
                 }
                 for link in links {
-                    if !crawl.links.contains(&link) {
-                        crawl.links.push(link.clone());
+                    let internal = same_origin(start, &link);
+                    if !collected.link(link.clone(), internal) {
+                        crawl.stopped = Some(format!("the link cap ({MAX_LINKS}) was reached"));
+                        break 'crawl;
                     }
-                    if !same_origin(start, &link) {
-                        external.insert(link.to_string());
+                    if !internal {
                         continue;
                     }
                     if depth + 1 > config.max_depth {
@@ -452,13 +547,11 @@ pub async fn crawl(
             frontier.len()
         ));
     }
-    // Record external links after the internal ones, so the report reads in discovery order.
-    for link in external {
-        if !crawl.links.iter().any(|l| l.to_string() == link)
-            && let Ok(parsed) = Url::parse(&link)
-        {
-            crawl.links.push(parsed);
-        }
+    let (links, forms, capped) = collected.finish();
+    crawl.links = links;
+    crawl.forms = forms;
+    if capped && crawl.stopped.is_none() {
+        crawl.stopped = Some(format!("the link cap ({MAX_LINKS}) was reached"));
     }
     crawl
 }
@@ -567,6 +660,129 @@ Allow: /admin/public
         assert!(!robots_allows(&disallow, "/admin/public"));
         assert!(robots_allows(&disallow, "/"));
         assert!(robots_allows(&[], "/anything"));
+    }
+
+    #[test]
+    fn a_dot_segment_link_cannot_bypass_robots() {
+        let disallow = robots_disallow("User-agent: *\nDisallow: /private\n");
+        let base = Url::parse("http://app.example/").unwrap();
+        let link = base.join("/public/../private/secret").unwrap();
+        assert_eq!(
+            link.path, "/private/secret",
+            "the URL is normalised when it is resolved"
+        );
+        assert!(
+            !robots_allows(&disallow, &link.path),
+            "a normalised path under /private is disallowed"
+        );
+        // Even an un-normalised path is normalised before it is matched.
+        assert!(!robots_allows(&disallow, "/public/../private/secret"));
+        assert!(robots_allows(&disallow, "/public/secret"));
+        // The query does not take part in the match.
+        assert!(!robots_allows(&disallow, "/private?x=1"));
+    }
+
+    #[test]
+    fn an_https_page_does_not_treat_an_http_link_as_the_same_origin() {
+        let tls = Url::parse("https://app.example/").unwrap();
+        assert!(same_origin(
+            &tls,
+            &Url::parse("https://app.example/x").unwrap()
+        ));
+        assert!(
+            same_origin(&tls, &Url::parse("https://APP.EXAMPLE/x").unwrap()),
+            "the host comparison is case-insensitive"
+        );
+        assert!(
+            !same_origin(&tls, &Url::parse("http://app.example/x").unwrap()),
+            "a scheme change is a different origin"
+        );
+        assert!(
+            !same_origin(&tls, &Url::parse("https://app.example:8443/x").unwrap()),
+            "a port change is a different origin"
+        );
+        // The same host reached over plain HTTP on 443 is not the origin either.
+        assert!(!same_origin(
+            &tls,
+            &Url::parse("http://app.example:443/x").unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_link_collection_is_deduplicated_and_capped() {
+        let mut collected = Collector::new(2);
+        assert!(collected.link(Url::parse("http://h/a").unwrap(), true));
+        assert!(collected.link(Url::parse("http://h/b").unwrap(), false));
+        assert!(
+            collected.link(Url::parse("http://h/a").unwrap(), true),
+            "a duplicate is not a new link"
+        );
+        assert!(
+            !collected.link(Url::parse("http://h/c").unwrap(), true),
+            "the cap is full"
+        );
+        let (links, forms, capped) = collected.finish();
+        assert!(capped);
+        assert!(forms.is_empty());
+        let urls: Vec<String> = links.iter().map(ToString::to_string).collect();
+        assert_eq!(urls[0], "http://h/a", "internal links keep discovery order");
+        assert_eq!(
+            urls[1], "http://h/b",
+            "external links come after the internal ones"
+        );
+    }
+
+    #[test]
+    fn the_text_report_escapes_what_the_server_wrote() {
+        let crawl = Crawl {
+            start: Url::parse("http://app.example/").unwrap(),
+            pages: vec![Page {
+                url: Url::parse("http://app.example/").unwrap(),
+                status: 200,
+                title: Some("\u{1b}[31mHome\u{1b}[0m\nadmin: yes".into()),
+                depth: 0,
+                bytes: 10,
+                elapsed_ms: 1,
+                links: 0,
+                forms: 0,
+            }],
+            links: vec![],
+            forms: vec![Form {
+                action: Url::parse("http://app.example/login?next=/x").unwrap(),
+                method: "POST\nInjected: yes".into(),
+                fields: vec![Field {
+                    name: "user\u{1b}[2J".into(),
+                    kind: "text".into(),
+                }],
+            }],
+            errors: vec![(
+                "http://app.example/x".into(),
+                "the server answered HTTP/2\nX-Fake: yes".into(),
+            )],
+            disallowed: vec!["/private\nadmin".into()],
+            stopped: None,
+        };
+        let text = crawl.text();
+        assert!(
+            !text.contains('\u{1b}'),
+            "a raw escape reached the report: {text:?}"
+        );
+        assert!(
+            text.contains("\\x1b[31m"),
+            "the escape is visible text, not a terminal command: {text:?}"
+        );
+        assert!(
+            text.contains("POST\\nInjected: yes"),
+            "the line break is escaped: {text:?}"
+        );
+        for forged in ["Injected", "admin:", "X-Fake"] {
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(forged)),
+                "{forged} forged a report line: {text:?}"
+            );
+        }
     }
 
     /// A small multi-page site: one listener that answers by path.

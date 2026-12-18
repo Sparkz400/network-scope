@@ -72,6 +72,8 @@ impl Account {
 pub struct Roast {
     pub base: String,
     pub accounts: Vec<Account>,
+    /// True when the server stopped at the search size limit: the set is not complete.
+    pub truncated: bool,
 }
 
 impl Roast {
@@ -123,38 +125,58 @@ impl Roast {
              not their secrets. Fix: require pre-authentication on AS-REP-roastable accounts, replace \
              user service accounts with managed service accounts, and rotate the passwords of the rest.\n",
         );
+        if self.truncated {
+            out.push_str(
+                "\nNote: the server stopped at the search size limit (LDAP result 4). This list is \
+                 not the whole directory; narrow --base or ask the directory for a higher limit.\n",
+            );
+        }
         out
     }
 }
 
 /// Analyses the accounts a search returned.
 pub fn analyse(base: &str, accounts: Vec<Account>) -> Roast {
+    analyse_with_limit(base, accounts, false)
+}
+
+/// [`analyse`], also recording that the server cut the answer at its size limit.
+pub fn analyse_with_limit(base: &str, accounts: Vec<Account>, truncated: bool) -> Roast {
     Roast {
         base: base.to_string(),
         accounts,
+        truncated,
     }
 }
 
-/// The filter to ask for: user objects with the attributes that matter.
+/// The filter to ask for: user objects (not computers) with the attributes that matter.
+///
+/// A plain `(objectClass=*)` also returns computer objects, and a computer with a service principal
+/// name (every domain-joined machine has several) would then be reported as Kerberoastable. The
+/// directory is asked for users only, and the client filters again in [`query`] so a server that
+/// ignores the filter cannot turn a machine account into a finding.
 pub fn user_filter() -> ldap::Filter {
     ldap::Filter::And(vec![
-        ldap::Filter::Present("objectClass"),
+        ldap::Filter::Equal("objectClass", "user"),
+        ldap::Filter::Not(Box::new(ldap::Filter::Equal("objectClass", "computer"))),
         ldap::Filter::Present("sAMAccountName"),
     ])
 }
 
 /// The attributes the analysis needs.
-pub const ATTRIBUTES: [&str; 4] = [
+pub const ATTRIBUTES: [&str; 5] = [
     "sAMAccountName",
     "servicePrincipalName",
     "userAccountControl",
     "distinguishedName",
+    "objectClass",
 ];
 
 /// Runs the search: bind (anonymously unless credentials are given), then the user query.
 ///
 /// The permit is the authority and must be `Elicit`: a directory search is a guess that the server
-/// answers, and it is logged as an `auth-bind` with the base DN.
+/// answers, and it is logged as an `auth-bind` with the base DN. Returns the accounts and whether
+/// the server cut the answer at its size limit.
 pub async fn query(
     target: &Target,
     base: &str,
@@ -162,8 +184,8 @@ pub async fn query(
     limit: Duration,
     gate: &Gate,
     permit: &Permit<'_, Elicit>,
-) -> Result<Vec<Account>, String> {
-    let entries = ldap::search(
+) -> Result<(Vec<Account>, bool), String> {
+    let found = ldap::search_counted(
         target,
         base,
         &user_filter(),
@@ -175,10 +197,24 @@ pub async fn query(
         permit,
     )
     .await?;
-    Ok(entries
+    let accounts = found
+        .entries
         .into_iter()
+        .filter(|(_, attributes)| !is_computer(attributes))
         .map(|(dn, attributes)| account_from(dn, attributes))
-        .collect())
+        .collect();
+    Ok((accounts, found.truncated))
+}
+
+/// True when the entry's `objectClass` values include `computer`.
+///
+/// This is the client-side half of the filter: the directory should not return a computer for an
+/// `objectClass=user` query, but a server that ignores the filter must not make a machine account
+/// look Kerberoastable.
+fn is_computer(attributes: &BTreeMap<String, Vec<String>>) -> bool {
+    attributes
+        .get("objectclass")
+        .is_some_and(|values| values.iter().any(|v| v.eq_ignore_ascii_case("computer")))
 }
 
 fn account_from(dn: String, mut attrs: BTreeMap<String, Vec<String>>) -> Account {
@@ -265,15 +301,30 @@ mod tests {
         assert!(!text.contains("stale"));
     }
 
+    /// One TLV with the short or long form of the length, for entries that outgrow one byte.
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else {
+            let bytes: Vec<u8> = content
+                .len()
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|b| *b == 0)
+                .collect();
+            out.push(0x80 | bytes.len() as u8);
+            out.extend(bytes);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
     /// One LDAPMessage: SEQUENCE { INTEGER id, <op> }.
     fn message(id: u8, op: Vec<u8>) -> Vec<u8> {
         let mut content = vec![0x02, 0x01, id];
         content.extend(op);
-        let mut out = vec![0x30];
-        assert!(content.len() < 0x80, "the test messages are short");
-        out.push(content.len() as u8);
-        out.extend(content);
-        out
+        tlv(0x30, &content)
     }
 
     fn bind_response() -> Vec<u8> {
@@ -285,38 +336,50 @@ mod tests {
     }
 
     fn search_entry(sam: &str, uac: u32, spns: &[&str]) -> Vec<u8> {
+        entry_with_classes(
+            sam,
+            uac,
+            spns,
+            &["top", "person", "organizationalPerson", "user"],
+        )
+    }
+
+    /// A computer object: its `objectClass` includes `computer` and it carries SPNs.
+    fn computer_entry(sam: &str, spns: &[&str]) -> Vec<u8> {
+        entry_with_classes(
+            sam,
+            0x1000,
+            spns,
+            &["top", "person", "organizationalPerson", "user", "computer"],
+        )
+    }
+
+    fn entry_with_classes(sam: &str, uac: u32, spns: &[&str], classes: &[&str]) -> Vec<u8> {
         let attribute = |kind: &str, values: &[String]| {
             let mut set = vec![];
             for value in values {
-                set.push(0x04);
-                set.push(value.len() as u8);
-                set.extend(value.as_bytes());
+                set.extend(tlv(0x04, value.as_bytes()));
             }
-            let mut inner = vec![0x04, kind.len() as u8];
-            inner.extend(kind.as_bytes());
-            inner.push(0x31);
-            inner.push(set.len() as u8);
-            inner.extend(set);
-            let mut out = vec![0x30, inner.len() as u8];
-            out.extend(inner);
-            out
+            let mut inner = tlv(0x04, kind.as_bytes());
+            inner.extend(tlv(0x31, &set));
+            tlv(0x30, &inner)
         };
         let mut attrs = vec![];
         attrs.extend(attribute("sAMAccountName", &[sam.to_string()]));
         attrs.extend(attribute("userAccountControl", &[uac.to_string()]));
+        attrs.extend(attribute(
+            "objectClass",
+            &classes.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        ));
         if !spns.is_empty() {
             attrs.extend(attribute(
                 "servicePrincipalName",
                 &spns.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
             ));
         }
-        let mut body = vec![0x04, sam.len() as u8];
-        body.extend(sam.as_bytes());
-        body.push(0x30);
-        body.push(attrs.len() as u8);
-        body.extend(attrs);
-        let mut op = vec![0x64, body.len() as u8];
-        op.extend(body);
+        let mut body = tlv(0x04, sam.as_bytes());
+        body.extend(tlv(0x30, &attrs));
+        let op = tlv(0x64, &body);
         message(2, op)
     }
 
@@ -345,6 +408,12 @@ mod tests {
             let _ = socket.read(&mut buffer);
             let mut reply = search_entry("alice", 0x40_0000, &[]);
             reply.extend(search_entry("svc_sql", 0x200, &["MSSQLSvc/db:1433"]));
+            // A machine account with SPNs: every domain-joined computer has them, and it must not
+            // be reported as Kerberoastable.
+            reply.extend(computer_entry(
+                "WS01$",
+                &["HOST/ws01.corp.local", "RestrictedKrbHost/ws01"],
+            ));
             reply.extend(search_done());
             let _ = socket.write_all(&reply);
             let _ = socket.flush();
@@ -361,7 +430,7 @@ mod tests {
         let permit = cx
             .authorize::<Elicit>(crate::policy::Technique::LdapBind)
             .unwrap();
-        let accounts = query(
+        let (accounts, truncated) = query(
             &target,
             "DC=corp,DC=local",
             None,
@@ -371,11 +440,16 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!truncated);
         assert_eq!(accounts.len(), 2, "{accounts:?}");
         assert_eq!(accounts[0].sam, "alice");
         assert!(accounts[0].asrep_roastable());
         assert_eq!(accounts[1].sam, "svc_sql");
         assert!(accounts[1].kerberoastable());
+        assert!(
+            accounts.iter().all(|a| !a.sam.contains('$')),
+            "a computer object is not an account to roast: {accounts:?}"
+        );
         let roast = analyse("DC=corp,DC=local", accounts);
         assert_eq!(roast.asrep().len(), 1);
         assert_eq!(roast.kerberoast().len(), 1);
@@ -389,15 +463,55 @@ mod tests {
     }
 
     #[test]
-    fn the_search_filter_asks_for_users() {
+    fn the_search_filter_asks_for_users_and_excludes_computers() {
         let filter = user_filter();
         match filter {
             ldap::Filter::And(parts) => {
-                assert_eq!(parts.len(), 2);
-                assert_eq!(parts[0], ldap::Filter::Present("objectClass"));
+                assert_eq!(parts.len(), 3);
+                assert_eq!(
+                    parts[0],
+                    ldap::Filter::Equal("objectClass", "user"),
+                    "the query must ask for user objects"
+                );
+                assert_eq!(
+                    parts[1],
+                    ldap::Filter::Not(Box::new(ldap::Filter::Equal("objectClass", "computer"))),
+                    "computer objects carry SPNs and must be excluded"
+                );
+                assert_eq!(parts[2], ldap::Filter::Present("sAMAccountName"));
             }
             other => panic!("unexpected filter {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_computer_object_returned_anyway_is_not_an_account() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "objectclass".to_string(),
+            vec![
+                "top".to_string(),
+                "person".to_string(),
+                "organizationalPerson".to_string(),
+                "user".to_string(),
+                "computer".to_string(),
+            ],
+        );
+        assert!(is_computer(&attrs));
+        attrs.insert("objectclass".to_string(), vec!["user".to_string()]);
+        assert!(!is_computer(&attrs));
+        assert!(!is_computer(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_truncated_search_says_the_list_is_not_complete() {
+        let roast = analyse_with_limit("DC=corp", vec![account("alice", &[], 0x400000)], true);
+        let text = roast.text();
+        assert!(text.contains("size limit"), "{text}");
+        assert!(text.contains("not the whole directory"), "{text}");
+        // A complete answer says nothing about a limit.
+        let roast = analyse("DC=corp", vec![]);
+        assert!(!roast.text().contains("size limit"));
     }
 
     #[test]
@@ -411,9 +525,16 @@ mod tests {
             Some(vec![0x30, 0x03, 0x02, 0x01, 0x01])
         );
         assert!(buffer.is_empty());
-        // A stream that does not start with a SEQUENCE drops a byte rather than spinning.
+        // A stream with no SEQUENCE at all is dropped in one pass rather than a byte per call.
         let mut junk = vec![0x99, 0x00];
         assert!(ldap::split_message(&mut junk).is_none());
-        assert_eq!(junk, vec![0x00]);
+        assert!(junk.is_empty());
+        // A SEQUENCE tag hidden behind junk is found by the resynchronising drain.
+        let mut junk = vec![0x99, 0x42, 0x30, 0x03, 0x02, 0x01, 0x01];
+        assert_eq!(
+            ldap::split_message(&mut junk),
+            Some(vec![0x30, 0x03, 0x02, 0x01, 0x01])
+        );
+        assert!(junk.is_empty());
     }
 }

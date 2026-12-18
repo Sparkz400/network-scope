@@ -41,6 +41,11 @@ network-scope scan 10.9.0.0/24 --services --route socks5://10.0.0.5:1080 --dry-r
 
 UDP probes do not traverse a route (SOCKS5 UDP ASSOCIATE is not implemented); a scan that needs UDP across a pivot is out of scope for now, and the tool does not pretend otherwise.
 
+OT identification and `ot-read` are the same case and are refused outright when `--route` is set:
+the identification pass includes UDP protocols (BACnet Who-Is, FINS over UDP) and a raw DCP frame
+that a SOCKS5 CONNECT cannot carry, and sending only the TCP half directly would put the scanner's
+own address on the wire the route was meant to hide.
+
 ## Hazard and consent
 
 Both `route check` and `scan --route` are explicit, so typing them is the consent — the same rule that lets `wol` and `dcp` work under the default policy. The one exception is `--policy strict`, where "observe only" means exactly that and the pivot is refused with the ceiling named:

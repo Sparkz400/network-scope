@@ -242,6 +242,7 @@ async fn detect_passive(
     db: &ProbeDb,
     gate: &Gate,
     policy: SendPolicy,
+    protocols: &[String],
 ) -> Option<Outcome> {
     let mut s = connect(ip, port, limit, gate).await?;
     let null = db.null_probe();
@@ -253,7 +254,10 @@ async fn detect_passive(
     }
     match null.and_then(|p| ProbeDb::identify(p, &banner)) {
         Some(svc) => {
-            if svc.name == "ssh" && policy == SendPolicy::SshOrSilent {
+            if svc.name == "ssh"
+                && policy == SendPolicy::SshOrSilent
+                && protocol_selected(protocols, "ssh")
+            {
                 gate.note(PacketKind::SshBanner, "SSH identification and KEXINIT");
                 let Ok(permit) =
                     gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Ssh)
@@ -316,6 +320,7 @@ async fn tls_service(
     db: &ProbeDb,
     gate: &Gate,
     rounds: usize,
+    protocols: &[String],
 ) -> Option<Outcome> {
     let tcp = connect(ip, port, limit, gate).await?;
     gate.note(PacketKind::TlsClientHello, "TLS handshake");
@@ -357,7 +362,8 @@ async fn tls_service(
     } else if let Some(h) = {
         gate.note(PacketKind::HttpRequest, "GET /");
         match gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Http) {
-            Ok(permit) => {
+            // Inside the TLS session the GET is still the HTTP detector: the filter can keep it out.
+            Ok(permit) if protocol_selected(protocols, "http") => {
                 http_get(
                     &mut stream,
                     ip,
@@ -369,7 +375,7 @@ async fn tls_service(
                 )
                 .await
             }
-            Err(_) => None,
+            _ => None,
         }
     } {
         http_outcome(h, true, &mut out);
@@ -410,6 +416,12 @@ pub fn protocol_selected(protocols: &[String], name: &str) -> bool {
     })
 }
 
+/// Whether the SMB negotiate may run for this port under the filter. The negotiate is only ever
+/// sent to 445, and only when the SMB detector is selected (`--protocols ssh` must not send it).
+fn smb_selected(port: u16, protocols: &[String]) -> bool {
+    port == 445 && protocol_selected(protocols, "smb")
+}
+
 /// Identifies the service on an open TCP port. Returns `None` when the port could not even be
 /// connected to a second time (it closed, or the host rate-limited us).
 pub async fn detect(
@@ -446,12 +458,12 @@ async fn detect_with(
     protocols: &[String],
 ) -> Option<Outcome> {
     if policy != SendPolicy::Normal {
-        return detect_passive(ip, port, limit, db, gate, policy).await;
+        return detect_passive(ip, port, limit, db, gate, policy, protocols).await;
     }
     // A reader that asks for specific protocols only does not pay for the TLS handshake either.
     if TLS_PORTS.contains(&port)
         && protocol_selected(protocols, "tls")
-        && let Some(out) = tls_service(ip, port, limit, db, gate, rounds).await
+        && let Some(out) = tls_service(ip, port, limit, db, gate, rounds, protocols).await
     {
         return Some(out);
     }
@@ -470,6 +482,7 @@ async fn detect_with(
         Some("http" | "msrpc" | "netbios-ssn" | "wsman" | "microsoft-ds")
     );
     if client_first
+        && protocol_selected(protocols, "http")
         && candidates.is_empty()
         && port != 445
         && let Some(mut s) = connect(ip, port, limit, gate).await
@@ -501,7 +514,7 @@ async fn detect_with(
                 http_outcome(h, false, &mut out);
                 return Some(out);
             }
-            if svc.name == "ssh" {
+            if svc.name == "ssh" && protocol_selected(protocols, "ssh") {
                 gate.note(PacketKind::SshBanner, "SSH identification and KEXINIT");
                 let Ok(permit) =
                     gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Ssh)
@@ -547,6 +560,7 @@ async fn detect_with(
         if let Some(mut svc) = ProbeDb::identify(probe, &reply) {
             drop(stream);
             if probe.name == "rdp"
+                && protocol_selected(protocols, "rdp")
                 && svc.info.starts_with("NLA")
                 && let Some(extra) = rdp_nla_check(ip, port, limit, gate).await
             {
@@ -556,14 +570,15 @@ async fn detect_with(
             return Some(out);
         }
     }
-    if port == 445
+    if smb_selected(port, protocols)
         && let Some(smb) = smb_negotiate(ip, port, limit, gate).await
     {
         out.service = smb.service;
         out.fields.extend(smb.fields);
         return Some(out);
     }
-    if let Some(mut s) = connect(ip, port, limit, gate).await
+    if protocol_selected(protocols, "http")
+        && let Some(mut s) = connect(ip, port, limit, gate).await
         && let Some(h) = {
             gate.note(PacketKind::HttpRequest, "GET /");
             {
@@ -578,7 +593,8 @@ async fn detect_with(
         return Some(out);
     }
     if !TLS_PORTS.contains(&port)
-        && let Some(tls_out) = tls_service(ip, port, limit, db, gate, rounds).await
+        && protocol_selected(protocols, "tls")
+        && let Some(tls_out) = tls_service(ip, port, limit, db, gate, rounds, protocols).await
     {
         return Some(tls_out);
     }
@@ -591,13 +607,22 @@ async fn detect_with(
 /// TLS port, or a silent one): such a port is identified in full every time. Sends nothing beyond
 /// what service identification sends to the same port (the connection and, for web servers,
 /// `GET /`), and nothing at all to printer ports.
-pub async fn fingerprint(ip: IpAddr, port: u16, limit: Duration, gate: &Gate) -> Option<String> {
+pub async fn fingerprint(
+    ip: IpAddr,
+    port: u16,
+    limit: Duration,
+    gate: &Gate,
+    protocols: &[String],
+) -> Option<String> {
     let mut s = connect(ip, port, limit, gate).await?;
     let banner = read_some(&mut s, Duration::from_millis(300), 4096).await;
     if !banner.is_empty() {
         return Some(format!("banner:{}", crate::incremental::hash(&banner)));
     }
-    if send_policy(port) == SendPolicy::Normal && !TLS_PORTS.contains(&port) {
+    if send_policy(port) == SendPolicy::Normal
+        && !TLS_PORTS.contains(&port)
+        && protocol_selected(protocols, "http")
+    {
         gate.note(PacketKind::HttpRequest, "GET /");
         let h = {
             let permit = gate
@@ -1074,6 +1099,7 @@ mod tests {
             &ProbeDb::builtin(),
             &Gate::unlimited(),
             4,
+            &[],
         )
         .await
         .unwrap();
@@ -1094,5 +1120,153 @@ mod tests {
         assert!(protocol_selected(&["HTTPS".into()], "https-probe"));
         // An empty token in the list must not select everything by accident.
         assert!(!protocol_selected(&[String::new()], "ssh"));
+    }
+
+    /// A probe database with only a null probe that waits 120 ms: the filter tests must not spend
+    /// the built-in banner wait on every silent listener.
+    fn quiet_db() -> ProbeDb {
+        ProbeDb {
+            probes: vec![Probe {
+                name: "banner".into(),
+                ports: vec![],
+                payload: vec![],
+                wait: Duration::from_millis(120),
+                rules: vec![],
+            }],
+            udp: vec![],
+        }
+    }
+
+    /// A silent listener on `wanted` that counts connections and records every byte it receives
+    /// (answering an HTTP request so a detector that sends one gets a reply). `None` when the port
+    /// is taken, so a test on 8008 or 8443 skips instead of failing on a busy host.
+    async fn counting_server(
+        wanted: u16,
+    ) -> Option<(
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    )> {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let listener = TcpListener::bind(("127.0.0.1", wanted)).await.ok()?;
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (task_connections, task_received) = (connections.clone(), received.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                task_connections.fetch_add(1, SeqCst);
+                let received = task_received.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                // The guard is dropped before the await below (a future that
+                                // holds it is not `Send`).
+                                let request = {
+                                    let mut all = received.lock().unwrap();
+                                    all.extend_from_slice(&buf[..n]);
+                                    all.clone()
+                                };
+                                if request.starts_with(b"GET ") {
+                                    let _ = s
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nServer: lab/1.0\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Some((port, connections, received))
+    }
+
+    /// `--protocols ssh` on a silent port sends no HTTP request and no TLS hello: the fallbacks are
+    /// detector branches of their own and the filter reaches every one of them.
+    #[tokio::test]
+    async fn a_protocol_filter_stops_the_http_and_tls_fallbacks() {
+        // A port the client-first path answers (`port_hint` calls 8008 HTTP): with the filter on
+        // "ssh" even that first GET is not sent.
+        let Some((port, connections, received)) = counting_server(8008).await else {
+            return;
+        };
+        let out = detect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            Duration::from_secs(1),
+            &quiet_db(),
+            &Gate::unlimited(),
+            4,
+            &["ssh".into()],
+        )
+        .await;
+        assert!(out.is_some());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the banner wait may connect; the HTTP and TLS fallbacks are filtered out"
+        );
+        let sent = received.lock().unwrap().clone();
+        assert!(
+            sent.is_empty(),
+            "a --protocols ssh run sent {:?}",
+            String::from_utf8_lossy(&sent)
+        );
+    }
+
+    /// `--protocols http` on a TLS port sends the HTTP request and never a TLS ClientHello.
+    #[tokio::test]
+    async fn the_http_filter_sends_http_and_no_tls_hello_on_a_tls_port() {
+        // 8443 is in the TLS port table, so without the filter the handshake would go first.
+        let Some((port, _connections, received)) = counting_server(8443).await else {
+            return;
+        };
+        let out = detect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            Duration::from_secs(2),
+            &quiet_db(),
+            &Gate::unlimited(),
+            4,
+            &["http".into()],
+        )
+        .await;
+        assert_eq!(out.unwrap().service.unwrap().name, "http");
+        let received = received.lock().unwrap().clone();
+        assert!(
+            received.starts_with(b"GET / HTTP/1.1\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_ne!(
+            received.first().copied(),
+            Some(0x16),
+            "a TLS ClientHello was sent under --protocols http"
+        );
+    }
+
+    #[test]
+    fn the_smb_negotiate_needs_the_smb_detector_and_port_445() {
+        assert!(smb_selected(445, &[]));
+        assert!(smb_selected(445, &["smb".into()]));
+        assert!(smb_selected(445, &["http".into(), "smb".into()]));
+        assert!(!smb_selected(445, &["http".into()]));
+        assert!(!smb_selected(445, &["ssh".into()]));
+        // Another port is never negotiated on, whatever the filter says.
+        assert!(!smb_selected(139, &[]));
+        assert!(!smb_selected(139, &["smb".into()]));
     }
 }

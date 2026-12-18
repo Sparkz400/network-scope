@@ -13,6 +13,7 @@
 //! our own DATA exactly once, and a server that keeps a response alive past the window is reported
 //! as truncated rather than being granted an unbounded credit.
 
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 pub mod hpack;
@@ -39,6 +40,32 @@ pub(crate) const STREAM: u32 = 1;
 
 /// The largest frame payload we accept; the protocol allows 2^24-1 but no peer needs that here.
 const MAX_FRAME: u32 = 1 << 20;
+
+/// The most frames one exchange reads. A peer that answers with PING or empty DATA for ever must not
+/// keep a scan inside this loop.
+const MAX_FRAMES: usize = 4096;
+
+/// The decoded-header budget: HPACK can turn a handful of compressed bytes into many fields, so the
+/// decoded size is bounded as well as the compressed block.
+fn header_budget(max_headers: usize) -> usize {
+    max_headers.saturating_mul(8).min(1 << 20)
+}
+
+/// Refuses a decoded header set above the budget (the HPACK amplification).
+fn check_header_budget(max_headers: usize, fields: &[hpack::Field]) -> Result<(), String> {
+    let budget = header_budget(max_headers);
+    let size: usize = fields
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 32)
+        .sum();
+    if size > budget {
+        return Err(format!(
+            "the decoded response headers need {size} bytes, above the {budget}-byte budget: the \
+             block is an HPACK amplification"
+        ));
+    }
+    Ok(())
+}
 
 /// One header field of a response, with the pseudo-headers already split off.
 #[derive(Clone, Debug, Default)]
@@ -96,8 +123,38 @@ where
 /// One request/response exchange on `stream`, which must be at the start of an HTTP/2 connection.
 ///
 /// `headers` are the request fields without pseudo-headers; `authority` is the `:authority` value
-/// and `path` the `:path`. `max_body` and `max_headers` bound what a server can make us hold.
+/// and `path` the `:path`. `max_body` and `max_headers` bound what a server can make us hold, and
+/// `timeout` bounds the whole exchange: a server that sends its headers and then goes quiet must not
+/// hold the scan.
 pub(crate) async fn exchange<S, C>(
+    stream: &mut S,
+    request: (&str, &str, &str, &str, &[(&str, &str)]),
+    body: &[u8],
+    max_body: usize,
+    max_headers: usize,
+    timeout: Duration,
+    permit: &crate::authority::Permit<'_, C>,
+) -> Result<Response, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: crate::authority::Class,
+{
+    match tokio::time::timeout(
+        timeout,
+        exchange_inner(stream, request, body, max_body, max_headers, permit),
+    )
+    .await
+    {
+        Err(_) => Err(format!(
+            "the HTTP/2 exchange did not finish within {} ms",
+            timeout.as_millis()
+        )),
+        Ok(result) => result,
+    }
+}
+
+/// The exchange itself, without the deadline wrapper.
+async fn exchange_inner<S, C>(
     stream: &mut S,
     request: (&str, &str, &str, &str, &[(&str, &str)]),
     body: &[u8],
@@ -142,7 +199,17 @@ where
     let mut header_block: Vec<u8> = Vec::new();
     let mut expect_continuation = false;
     let mut headers_done = false;
+    // END_STREAM may arrive on the HEADERS frame (a header-only response, which is what a 204 or a
+    // redirect looks like) or on the final CONTINUATION. It is the only thing that ends the loop.
+    let mut end_stream = false;
+    let mut frames = 0usize;
     loop {
+        frames += 1;
+        if frames > MAX_FRAMES {
+            return Err(format!(
+                "the HTTP/2 exchange read more than {MAX_FRAMES} frames without finishing"
+            ));
+        }
         let (kind, flags, stream_id, payload) = read_frame(stream).await?;
         match kind {
             SETTINGS => {
@@ -166,13 +233,13 @@ where
                 if header_block.len() > max_headers {
                     return Err("the response header block is above the cap".into());
                 }
+                if flags & END_STREAM != 0 {
+                    end_stream = true;
+                }
                 if flags & END_HEADERS == 0 {
                     expect_continuation = true;
                 } else {
                     headers_done = true;
-                }
-                if flags & END_STREAM != 0 {
-                    // The headers are the whole response.
                 }
             }
             CONTINUATION if stream_id == STREAM && expect_continuation => {
@@ -196,8 +263,9 @@ where
                 } else {
                     response.body.extend_from_slice(&payload);
                 }
-                // Give the peer its credit back for what we accepted (RFC 7540 Section 6.9.1).
-                if !payload.is_empty() {
+                // Give the peer its credit back for what we accepted (RFC 7540 Section 6.9.1) —
+                // not once the cap is reached: the response is truncated and more body is not wanted.
+                if !payload.is_empty() && !response.truncated {
                     let mut update = Vec::new();
                     frame(
                         &mut update,
@@ -216,7 +284,7 @@ where
                     let _ = crate::wire::write_all(stream, &update, permit).await;
                 }
                 if flags & END_STREAM != 0 {
-                    break;
+                    end_stream = true;
                 }
             }
             RST_STREAM if stream_id == STREAM => {
@@ -234,27 +302,21 @@ where
             // PRIORITY, PUSH_PROMISE and unknown types are ignored, as the protocol requires.
             _ => {}
         }
-        if headers_done && !decoder_started(&header_block) {
-            continue;
-        }
+        // The header block is decoded as soon as it is complete, exactly once.
         if headers_done && response.status == 0 {
             let fields = decoder.decode(&header_block)?;
+            check_header_budget(max_headers, &fields)?;
             apply(&mut response, fields)?;
         }
-    }
-    if response.status == 0 {
-        // END_STREAM without headers cannot happen after a HEADERS frame, but be explicit.
-        let fields = decoder.decode(&header_block)?;
-        apply(&mut response, fields)?;
+        // The peer said the response ends here, or our body cap already did.
+        if (headers_done && end_stream) || response.truncated {
+            break;
+        }
     }
     if response.status == 0 {
         return Err("the response has no :status".into());
     }
     Ok(response)
-}
-
-fn decoder_started(block: &[u8]) -> bool {
-    !block.is_empty()
 }
 
 fn apply(response: &mut Response, fields: Vec<(String, String)>) -> Result<(), String> {
@@ -345,6 +407,75 @@ mod tests {
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest).await;
     }
 
+    /// Reads the client preface and its SETTINGS frame.
+    async fn read_handshake<S>(server: &mut S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut preface = [0u8; 24];
+        server.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, PREFACE);
+        let mut head = [0u8; 9];
+        server.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[3], SETTINGS);
+        let len =
+            (u32::from(head[0]) << 16 | u32::from(head[1]) << 8 | u32::from(head[2])) as usize;
+        let mut payload = vec![0u8; len];
+        server.read_exact(&mut payload).await.unwrap();
+    }
+
+    /// A server that answers with a header block only, with END_STREAM on the HEADERS frame or split
+    /// over a HEADERS + CONTINUATION pair (END_STREAM on the first frame, END_HEADERS on the last).
+    async fn serve_headers_only<S>(mut server: S, block: Vec<u8>, split: bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        read_handshake(&mut server).await;
+        let mut out = Vec::new();
+        frame(&mut out, SETTINGS, 0, 0, &[]);
+        if split {
+            let (first, rest) = block.split_at(1);
+            frame(&mut out, HEADERS, END_STREAM, STREAM, first);
+            frame(
+                &mut out,
+                CONTINUATION,
+                END_HEADERS | END_STREAM,
+                STREAM,
+                rest,
+            );
+        } else {
+            frame(&mut out, HEADERS, END_HEADERS | END_STREAM, STREAM, &block);
+        }
+        server.write_all(&out).await.unwrap();
+        server.flush().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest).await;
+    }
+
+    async fn run_exchange<S>(client: &mut S) -> Result<Response, String>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let permits = test_permit();
+        exchange(
+            client,
+            (
+                "GET",
+                "https",
+                "example.com",
+                "/",
+                &[("user-agent", "NetworkScope")][..],
+            ),
+            &[],
+            1 << 20,
+            64 << 10,
+            Duration::from_secs(1),
+            &permits,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn an_exchange_reads_the_headers_and_the_body() {
         let (mut client, server) = tokio::io::duplex(64 << 10);
@@ -362,6 +493,7 @@ mod tests {
             &[],
             1 << 20,
             64 << 10,
+            Duration::from_secs(1),
             &permits,
         )
         .await
@@ -377,5 +509,104 @@ mod tests {
                 .iter()
                 .any(|(n, v)| n == "x-test" && v == "hi")
         );
+    }
+
+    #[tokio::test]
+    async fn a_header_only_response_ends_the_exchange() {
+        for split in [false, true] {
+            let (mut client, server) = tokio::io::duplex(64 << 10);
+            let block = hpack::encode(&[(":status", "204"), ("x-test", "headers only")]);
+            let task = tokio::spawn(serve_headers_only(server, block, split));
+            let response = tokio::time::timeout(Duration::from_secs(2), run_exchange(&mut client))
+                .await
+                .expect("the exchange must end on END_STREAM, not hang")
+                .unwrap();
+            drop(client);
+            task.await.unwrap();
+            assert_eq!(response.status, 204, "split={split}");
+            assert!(response.body.is_empty());
+            assert!(!response.truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_that_expands_past_the_decoded_budget_is_refused() {
+        // 60 bytes on the wire (one :status and 59 indexed `accept-encoding` fields) decode to well
+        // over the 8x64-byte budget, which is the HPACK amplification this closes.
+        let mut block = vec![0x88u8];
+        block.extend(std::iter::repeat_n(0x8fu8, 59));
+        assert_eq!(block.len(), 60, "the block itself is under the 64-byte cap");
+        let (mut client, server) = tokio::io::duplex(64 << 10);
+        let task = tokio::spawn(serve_headers_only(server, block, false));
+        let permits = test_permit();
+        let err = exchange(
+            &mut client,
+            (
+                "GET",
+                "https",
+                "example.com",
+                "/",
+                &[("user-agent", "NetworkScope")][..],
+            ),
+            &[],
+            1 << 20,
+            64,
+            Duration::from_secs(1),
+            &permits,
+        )
+        .await
+        .unwrap_err();
+        drop(client);
+        task.await.unwrap();
+        assert!(err.contains("budget"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_exceeds_the_cap_is_truncated_without_waiting() {
+        // END_STREAM never arrives and the body is larger than the cap: the exchange must return the
+        // truncated response rather than read until the deadline.
+        let (mut client, server) = tokio::io::duplex(64 << 10);
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut server = server;
+            read_handshake(&mut server).await;
+            let mut out = Vec::new();
+            frame(&mut out, SETTINGS, 0, 0, &[]);
+            let block = hpack::encode(&[(":status", "200")]);
+            frame(&mut out, HEADERS, END_HEADERS, STREAM, &block);
+            frame(&mut out, DATA, 0, STREAM, b"0123456789");
+            frame(&mut out, DATA, 0, STREAM, b"more bytes");
+            server.write_all(&out).await.unwrap();
+            server.flush().await.unwrap();
+            let mut rest = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest).await;
+        });
+        let permits = test_permit();
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            exchange(
+                &mut client,
+                (
+                    "GET",
+                    "https",
+                    "example.com",
+                    "/",
+                    &[("user-agent", "NetworkScope")][..],
+                ),
+                &[],
+                5,
+                64 << 10,
+                Duration::from_secs(1),
+                &permits,
+            ),
+        )
+        .await
+        .expect("a capped body must end the exchange")
+        .unwrap();
+        drop(client);
+        let _ = task.await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"01234");
+        assert!(response.truncated);
     }
 }

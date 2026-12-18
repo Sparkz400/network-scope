@@ -382,37 +382,103 @@ pub fn parse_crontab(text: &str) -> Vec<Schedule> {
             });
             continue;
         }
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 6 {
+        // Five time fields, then the command. The command is the rest of the line after the fifth
+        // token, so its own spacing (and an aligned crontab's wide gaps) is kept as written.
+        let mut offset = 0usize;
+        let mut when = String::new();
+        let mut time_fields = 0usize;
+        for field in 0..5 {
+            while offset < line.len() && line.as_bytes()[offset].is_ascii_whitespace() {
+                offset += 1;
+            }
+            let start = offset;
+            while offset < line.len() && !line.as_bytes()[offset].is_ascii_whitespace() {
+                offset += 1;
+            }
+            if start == offset {
+                break;
+            }
+            time_fields += 1;
+            if field > 0 {
+                when.push(' ');
+            }
+            when.push_str(&line[start..offset]);
+        }
+        if time_fields < 5 {
             continue;
         }
-        // Five time fields, then the command (which may contain spaces).
-        let when = fields[..5].join(" ");
-        let command = line
-            .splitn(6, char::is_whitespace)
-            .nth(5)
-            .unwrap_or("")
-            .to_string();
+        let command = line[offset..].trim();
+        if command.is_empty() {
+            continue;
+        }
         out.push(Schedule {
             source: "cron".into(),
             when,
-            command: compact(&command),
+            command: compact(command),
         });
     }
     out
 }
 
-/// Parses `reg query ...Run` output. Each value line is `    Name    REG_SZ    path`.
+/// Parses `reg query ...Run` output. Each value line is `    Name    REG_SZ    path`: the columns
+/// are separated by runs of four or more spaces, so a value name may contain single spaces
+/// (`electron.app.LM Studio`, `Focusrite Notifier`).
 pub fn parse_run_keys(text: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 3 || !fields[1].starts_with("REG_") {
+        let columns = reg_columns(line);
+        if columns.len() < 3 {
             continue;
         }
-        out.push((fields[0].to_string(), fields[2..].join(" ")));
+        let name = columns[0].1;
+        let kind = columns[1].1;
+        if !kind.starts_with("REG_") {
+            continue;
+        }
+        // The value is the rest of the line after the type column, so a path that happens to
+        // contain a wide gap is kept verbatim.
+        let value = line[columns[2].0..].trim();
+        if value.is_empty() {
+            continue;
+        }
+        out.push((name.to_string(), value.to_string()));
     }
     out
+}
+
+/// The byte ranges of a `reg query` line's columns, trimmed and located, splitting at each run of
+/// four or more spaces (a value name keeps its single spaces).
+fn reg_columns(line: &str) -> Vec<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut columns: Vec<(usize, &str)> = vec![];
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b' ' && bytes[i] != b'\t' {
+            i += 1;
+            continue;
+        }
+        let run = i;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i - run < 4 {
+            continue;
+        }
+        let segment = line[start..run].trim_end();
+        if !segment.is_empty() {
+            let from = start + (segment.len() - segment.trim_start().len());
+            columns.push((from, line[from..run].trim_end()));
+        }
+        start = i;
+    }
+    let tail = &line[start..];
+    let trimmed = tail.trim_end();
+    if !trimmed.is_empty() {
+        let from = start + (trimmed.len() - trimmed.trim_start().len());
+        columns.push((from, &line[from..]));
+    }
+    columns
 }
 
 /// Parses `systemctl list-unit-files --state=enabled --type=service --no-legend`.
@@ -585,20 +651,32 @@ pub fn analyse(sources: &Sources) -> Report {
         });
     }
     if sources.crontab.is_none() && sources.cron_files.is_none() {
-        if sources.schtasks.is_some() {
-            // Windows: the task list is the scheduled work, so the crontab unknown does not apply.
-        } else {
-            report.unknown.push(
-                "scheduled work: neither the user crontab, the system cron directories nor the \
-                 Windows task list were read"
-                    .into(),
-            );
-        }
+        report.unknown.push(
+            "scheduled work: neither the user crontab nor the system cron directories were read \
+             (no POSIX cron source answered)"
+                .into(),
+        );
+    }
+    if sources.schtasks.is_none() {
+        report.unknown.push(
+            "scheduled work: the Windows task list (`schtasks /query /fo LIST /v`) was not read"
+                .into(),
+        );
     }
     // Windows scheduled tasks, in full: who runs them, when, and what they run. A task running as a
     // privileged account from a user-writable path is the classic local persistence.
     if let Some(tasks) = sources.schtasks.as_deref() {
-        for task in parse_schtasks(tasks) {
+        let parsed = parse_schtasks(tasks);
+        // A localised `schtasks` prints translated field names, which the parser cannot read: an
+        // empty list then means "not understood", not "no scheduled work".
+        if parsed.is_empty() && !tasks.trim().is_empty() && !english_schtasks_fields(tasks) {
+            report.unknown.push(
+                "scheduled work: `schtasks` printed output but none of its fields were recognised \
+                 (a localised Windows task list), so the tasks were not read"
+                    .into(),
+            );
+        }
+        for task in parsed {
             let path = task.action.trim_matches('"');
             let binary = path.split('"').next().unwrap_or(path).trim();
             let privileged = task.run_as.eq_ignore_ascii_case("system")
@@ -694,6 +772,12 @@ pub fn analyse(sources: &Sources) -> Report {
                 },
             });
         }
+    } else {
+        report.unknown.push(
+            "boot services: the systemd unit list (`systemctl list-unit-files --state=enabled`) \
+             was not read"
+                .into(),
+        );
     }
     // Sudo rules: named, not interpreted.
     if let Some(sudoers) = sources.sudoers.as_deref() {
@@ -714,8 +798,27 @@ pub fn analyse(sources: &Sources) -> Report {
                 });
             }
         }
+    } else {
+        report.unknown.push(
+            "sudo rules: /etc/sudoers was not read (the file is root-only) and `sudo -l` was not \
+             attempted, so no sudo rule is listed"
+                .into(),
+        );
     }
     report
+}
+
+/// True when `schtasks` output carries at least one English field name, so an empty parse is a
+/// malformed output rather than a translated one.
+fn english_schtasks_fields(text: &str) -> bool {
+    [
+        "TaskName:",
+        "Run As User:",
+        "Schedule Type:",
+        "Task To Run:",
+    ]
+    .iter()
+    .any(|field| text.contains(field))
 }
 
 /// Runs the collectors and analyses what came back.
@@ -743,18 +846,20 @@ pub fn collect() -> Report {
         "--no-legend",
     ]);
     if cfg!(windows) {
-        sources.run_keys = run(&[
-            "reg",
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-        ])
-        .or_else(|| {
+        // Both hives are persistence of their own: a machine-wide Run value must be reported even
+        // when the user's own key answered (an `.or_else` hid it entirely).
+        sources.run_keys = merge_queries(
+            run(&[
+                "reg",
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            ]),
             run(&[
                 "reg",
                 "query",
                 r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
-            ])
-        });
+            ]),
+        );
     }
     sources.sudoers = std::fs::read_to_string("/etc/sudoers").ok();
     // The binary each enabled unit runs, read from its unit file (the first 64 units; a host with
@@ -839,6 +944,17 @@ fn run(argv: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// The concatenation of two source queries: both results are kept (the two Windows Run hives are
+/// separate persistence), and a source is an unknown only when neither half answered.
+fn merge_queries(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())
@@ -917,6 +1033,19 @@ daemon:x:1:1::/usr/sbin:/usr/sbin/nologin
         assert_eq!(entries[1].when, "@reboot");
     }
 
+    /// An aligned crontab pads its fields: splitting on every whitespace character loses the
+    /// command, so the command is the rest of the line after the fifth time field.
+    #[test]
+    fn an_aligned_crontab_keeps_its_command() {
+        let text = "*/5  * * * * /bin/x\n0\t3\t* * 1   /usr/bin/run --flag\n";
+        let entries = parse_crontab(text);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].when, "*/5 * * * *");
+        assert_eq!(entries[0].command, "/bin/x");
+        assert_eq!(entries[1].when, "0 3 * * 1");
+        assert_eq!(entries[1].command, "/usr/bin/run --flag");
+    }
+
     #[test]
     fn run_key_values_are_parsed_from_reg_output() {
         let text = "\
@@ -928,6 +1057,128 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
         assert_eq!(values.len(), 2);
         assert_eq!(values[0].0, "OneDrive");
         assert!(values[1].1.contains("upd.exe"));
+    }
+
+    /// `reg query` separates its columns with runs of spaces, so a value name may contain single
+    /// spaces and must not be truncated to its first word.
+    #[test]
+    fn run_key_names_with_spaces_are_kept() {
+        let text = "\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
+    electron.app.LM Studio    REG_SZ    \"C:\\Users\\a\\AppData\\Local\\Programs\\LM Studio\\LM Studio.exe\"
+    Focusrite Notifier    REG_SZ    C:\\Program Files\\Focusrite\\Notifier.exe
+HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
+    SecurityHealth    REG_SZ    C:\\Windows\\system32\\SecurityHealthSystray.exe
+    (Default)    REG_EXPAND_SZ    %SystemRoot%\\tool.exe --quiet
+";
+        let values = parse_run_keys(text);
+        assert_eq!(values.len(), 4, "{values:?}");
+        assert_eq!(values[0].0, "electron.app.LM Studio");
+        assert!(
+            values[0].1.contains("LM Studio.exe") && values[0].1.starts_with('"'),
+            "{values:?}"
+        );
+        assert_eq!(values[1].0, "Focusrite Notifier");
+        assert_eq!(values[1].1, "C:\\Program Files\\Focusrite\\Notifier.exe");
+        assert_eq!(values[2].0, "SecurityHealth");
+        assert_eq!(values[3].0, "(Default)");
+        assert_eq!(values[3].1, "%SystemRoot%\\tool.exe --quiet");
+    }
+
+    /// Both Windows Run hives are persistence of their own; the source is an unknown only when
+    /// neither could be read.
+    #[test]
+    fn both_run_hives_are_read() {
+        let hkcu = "HKEY_CURRENT_USER\n    One    REG_SZ    C:\\a.exe\n";
+        let hklm = "HKEY_LOCAL_MACHINE\n    Two    REG_SZ    C:\\b.exe\n";
+        assert!(
+            merge_queries(Some(hkcu.into()), None).is_some()
+                && merge_queries(None, Some(hklm.into())).is_some()
+        );
+        assert_eq!(merge_queries(None, None), None);
+        let sources = Sources {
+            run_keys: merge_queries(Some(hkcu.into()), Some(hklm.into())),
+            ..Sources::default()
+        };
+        let report = analyse(&sources);
+        let names: Vec<&str> = report
+            .of(Kind::Autorun)
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert!(names.contains(&"One"), "{names:?}");
+        assert!(names.contains(&"Two"), "{names:?}");
+    }
+
+    /// A localised `schtasks` prints translated field names: an empty parse then means "not
+    /// understood", not "no scheduled work".
+    #[test]
+    fn a_localised_task_list_is_an_unknown_not_an_empty_result() {
+        let text = "Ordnername: \\\nAufgabenname: \\Update\nAusführen als: SYSTEM\n";
+        let report = analyse(&Sources {
+            schtasks: Some(text.into()),
+            ..Sources::default()
+        });
+        assert!(
+            report.items.iter().all(|i| i.kind != Kind::ScheduledTask),
+            "{:?}",
+            report.items
+        );
+        assert!(
+            report
+                .unknown
+                .iter()
+                .any(|u| u.contains("none of its fields were recognised")),
+            "{:?}",
+            report.unknown
+        );
+        // English fields with no task are malformed output, not a translation: no such unknown.
+        let report = analyse(&Sources {
+            schtasks: Some("TaskName: \\X\nTask To Run: C:\\x.exe\n".into()),
+            ..Sources::default()
+        });
+        assert!(
+            report.items.iter().any(|i| i.kind == Kind::ScheduledTask),
+            "{:?}",
+            report.items
+        );
+        assert!(
+            !report
+                .unknown
+                .iter()
+                .any(|u| u.contains("none of its fields were recognised")),
+            "{:?}",
+            report.unknown
+        );
+    }
+
+    /// Every source that could not be read is an explicit unknown, never an empty list.
+    #[test]
+    fn unread_sources_become_unknowns() {
+        let report = analyse(&Sources::default());
+        for needle in [
+            "systemd unit list",
+            "/etc/sudoers",
+            "sudo -l",
+            "Windows task list",
+            "user crontab",
+        ] {
+            assert!(
+                report.unknown.iter().any(|u| u.contains(needle)),
+                "{needle} missing from {:?}",
+                report.unknown
+            );
+        }
+        if cfg!(windows) {
+            assert!(
+                report
+                    .unknown
+                    .iter()
+                    .any(|u| u.contains("the Run keys were not read")),
+                "{:?}",
+                report.unknown
+            );
+        }
     }
 
     #[test]
@@ -1067,7 +1318,12 @@ Run As User:                          SYSTEM\nSchedule Type:                    
         };
         let report = analyse(&sources);
         assert!(
-            !report.unknown.iter().any(|u| u.contains("scheduled work")),
+            report.items.iter().any(|i| i.kind == Kind::ScheduledTask),
+            "{:?}",
+            report.items
+        );
+        assert!(
+            !report.unknown.iter().any(|u| u.contains("task list")),
             "{:?}",
             report.unknown
         );

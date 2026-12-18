@@ -7,12 +7,11 @@
 //! would leave the scope the operator named.
 use crate::{
     authority::{self, Observe},
-    core::Gate,
     policy::{self, Hazard},
     ui::{
         Ctx,
         args::{number, policy_from_options},
-        output,
+        guard, output,
     },
     web::{self, Client, Options, Url, spider::Config as SpiderConfig},
 };
@@ -41,6 +40,10 @@ fn crawl(ctx: &mut Ctx) -> Result<(), String> {
     if let Err(denial) = effective.allows(policy::Technique::Http) {
         return Err(denial.explain(policy::Technique::Http, effective.ceiling));
     }
+    // The scope check runs before the runtime is built: a refused host sends nothing.
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&start.host))? {
+        return Ok(());
+    }
     let config = SpiderConfig {
         max_pages: number(&ctx.opts, "pages", 200usize)?.clamp(1, 10_000),
         max_depth: number(&ctx.opts, "depth", 3usize)?.min(16),
@@ -59,7 +62,7 @@ fn crawl(ctx: &mut Ctx) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
     let permit = cx
@@ -97,6 +100,9 @@ fn get(ctx: &mut Ctx) -> Result<(), String> {
     if let Err(denial) = effective.allows(policy::Technique::Http) {
         return Err(denial.explain(policy::Technique::Http, effective.ceiling));
     }
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&url.host))? {
+        return Ok(());
+    }
     let mut options = Options {
         timeout: std::time::Duration::from_millis(
             number(&ctx.opts, "timeout", 15_000u64)?.clamp(100, 120_000),
@@ -112,38 +118,45 @@ fn get(ctx: &mut Ctx) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
     let permit = cx
         .authorize::<Observe>(policy::Technique::Http)
         .map_err(|d| d.explain())?;
-    let host = url.host.clone();
+    // A redirect is followed only within the origin the operator named: the same scheme, the same
+    // host (compared case-insensitively) and the same port. Anything else is a different origin.
+    let origin = url.clone();
     let mut client = Client::new(options);
-    let response = runtime.block_on(client.follow(
-        &url_text,
-        &gate,
-        &permit,
-        &|candidate: &Url| candidate.host == host,
-    ))?;
+    let response =
+        runtime.block_on(
+            client.follow(&url_text, &gate, &permit, &|candidate: &Url| {
+                candidate.scheme == origin.scheme
+                    && candidate.port == origin.port
+                    && candidate.host.eq_ignore_ascii_case(&origin.host)
+            }),
+        )?;
     let mut text = format!(
         "GET {}\n  -> {} at {} ms (hazard {}, tls {})\n",
-        url_text,
-        response.summary(),
+        shown(&url_text, 400),
+        shown(&response.summary(), 400),
         response.elapsed_ms,
         Hazard::Observe.id(),
         response.tls
     );
     for (name, value) in &response.headers {
-        text.push_str(&format!("  {name}: {value}\n"));
+        // Header names and values are what the server wrote, so they are escaped before they reach
+        // the terminal: a value carrying an ESC would otherwise paint it, and a bare LF would forge
+        // a report line.
+        text.push_str(&format!("  {}: {}\n", shown(name, 64), shown(value, 512)));
     }
     text.push('\n');
     match std::str::from_utf8(&response.body) {
         Ok(body) => {
             let body = body.trim_end();
-            let shown: String = body.chars().take(4000).collect();
-            text.push_str(&shown);
-            if shown.chars().count() < body.chars().count() {
+            let excerpt: String = body.chars().take(4000).collect();
+            text.push_str(&shown(&excerpt, 4000));
+            if excerpt.chars().count() < body.chars().count() {
                 text.push_str("\n… (body truncated in the report)");
             }
             text.push('\n');
@@ -171,6 +184,9 @@ fn discover(ctx: &mut Ctx) -> Result<(), String> {
     if let Err(denial) = effective.allows(policy::Technique::Http) {
         return Err(denial.explain(policy::Technique::Http, effective.ceiling));
     }
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&start.host))? {
+        return Ok(());
+    }
     let config = web::discover::Config {
         max_pages: number(&ctx.opts, "pages", 100usize)?.clamp(1, 2_000),
         max_depth: number(&ctx.opts, "depth", 2usize)?.min(16),
@@ -189,7 +205,7 @@ fn discover(ctx: &mut Ctx) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
     let permit = cx
@@ -231,6 +247,9 @@ fn mutate(ctx: &mut Ctx) -> Result<(), String> {
             denial.explain(policy::Technique::WebWrite, effective.ceiling)
         ));
     }
+    if !guard::enforce_hosts(ctx, std::slice::from_ref(&target.host))? {
+        return Ok(());
+    }
     let cleanup = match ctx.opts.get("cleanup").map(String::as_str) {
         None => effective.cleanup,
         Some("always") => policy::Cleanup::Always,
@@ -258,7 +277,7 @@ fn mutate(ctx: &mut Ctx) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
     let mut cx = authority::Cx::new(&gate, authority::Lease::unbounded(&effective));
     let permit = cx
@@ -271,17 +290,20 @@ fn mutate(ctx: &mut Ctx) -> Result<(), String> {
         &mut client,
         &gate,
         &permit,
-    ));
+    ))?;
+    // The report is printed in the requested format first; the verdict applies to both, so a run
+    // that left a file behind exits non-zero in JSON mode too.
     if ctx.opts.get("format").map(String::as_str) == Some("json") {
         let doc = crate::schema::object("web-mutate", &report)?;
-        return output(&format!("{doc}\n"), &ctx.opts);
+        output(&format!("{doc}\n"), &ctx.opts)?;
+    } else {
+        let mut text = report.text();
+        if ctx.opts.contains_key("sent-log") {
+            text.push('\n');
+            text.push_str(&crate::sendlog::format_table(&sent.snapshot()));
+        }
+        output(&text, &ctx.opts)?;
     }
-    let mut text = report.text();
-    if ctx.opts.contains_key("sent-log") {
-        text.push('\n');
-        text.push_str(&crate::sendlog::format_table(&sent.snapshot()));
-    }
-    output(&text, &ctx.opts)?;
     // A mutation that left something behind is not a successful run.
     if !report.cleanup.is_clean() && !report.dry_run {
         return Err(format!(
@@ -290,6 +312,15 @@ fn mutate(ctx: &mut Ctx) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// One server-written value for the terminal report: capped, then escaped.
+fn shown(raw: &str, max: usize) -> String {
+    let mut out: String = raw.chars().take(max).collect();
+    if raw.chars().count() > max {
+        out.push('…');
+    }
+    network_scope_core::text::escape(&out)
 }
 
 #[cfg(test)]
@@ -658,6 +689,177 @@ mod tests {
         assert!(run(&args(&["web", "get", "not-a-url"])).is_err());
         assert!(run(&args(&["web", "get"])).is_err());
         assert!(run(&args(&["web", "nope"])).is_err());
+    }
+
+    #[test]
+    fn the_report_escapes_what_the_server_wrote() {
+        // A header carrying a terminal escape and a bare LF (which the parser keeps inside the
+        // value), and a body with an escape of its own.
+        let addr = serve(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Trap: \u{1b}[31mred\u{1b}[0m\r\nX-Split: one\nInjected: yes\r\nContent-Length: 10\r\n\r\nhello \u{1b}[2J",
+        );
+        let dir = std::env::temp_dir().join(format!("ns-webesc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("get.txt");
+        run(&args(&[
+            "web",
+            "get",
+            &format!("http://127.0.0.1:{}/", addr.port()),
+            "--output",
+            out.to_str().unwrap(),
+            "--timeout",
+            "5000",
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            !text.contains('\u{1b}'),
+            "a raw escape reached the terminal report: {text:?}"
+        );
+        assert!(
+            text.contains("\\x1b[31m"),
+            "the escape is visible text: {text:?}"
+        );
+        assert!(
+            text.contains("one\\nInjected: yes"),
+            "the line break is escaped: {text:?}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("Injected")),
+            "a header value forged a report line: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_follow_returns_the_redirect_instead_of_an_error() {
+        let addr = serve(
+            "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.example/\r\nContent-Length: 0\r\n\r\n",
+        );
+        let dir = std::env::temp_dir().join(format!("ns-webnofollow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("get.txt");
+        run(&args(&[
+            "web",
+            "get",
+            &format!("http://127.0.0.1:{}/", addr.port()),
+            "--no-follow",
+            "--output",
+            out.to_str().unwrap(),
+            "--timeout",
+            "5000",
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("302 Found"), "{text}");
+        assert!(
+            text.contains("Location: http://elsewhere.example/"),
+            "the redirect is the answer: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_redirect_to_another_port_is_out_of_scope() {
+        let addr = serve(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n",
+        );
+        let err = run(&args(&[
+            "web",
+            "get",
+            &format!("http://127.0.0.1:{}/", addr.port()),
+            "--timeout",
+            "5000",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("outside the scan's scope"),
+            "a redirect to another origin is not followed: {err}"
+        );
+    }
+
+    #[test]
+    fn the_scope_guard_refuses_a_public_host_before_anything_is_sent() {
+        let dir = std::env::temp_dir().join(format!("ns-webguard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scope = dir.join("scope.txt");
+        std::fs::write(&scope, "127.0.0.0/8\n").unwrap();
+        // 8.8.8.8 is public and outside the declared scope: refused without a connection.
+        let status = run(&args(&[
+            "web",
+            "get",
+            "http://8.8.8.8/",
+            "--scope-file",
+            scope.to_str().unwrap(),
+            "--timeout",
+            "300",
+        ]))
+        .unwrap();
+        assert_eq!(status, crate::ui::ExitCode::Refused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_json_mutation_that_left_a_file_behind_exits_non_zero() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stored = Arc::new(Mutex::new(false));
+        let deleted = Arc::new(Mutex::new(false));
+        let (server_stored, server_deleted) = (stored.clone(), deleted.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let method = request.split_whitespace().next().unwrap_or("").to_string();
+                let response = match method.as_str() {
+                    "PUT" => {
+                        *server_stored.lock().unwrap() = true;
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                    "DELETE" => {
+                        *server_stored.lock().unwrap() = false;
+                        *server_deleted.lock().unwrap() = true;
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                    "GET" if *server_deleted.lock().unwrap() => {
+                        // The delete was accepted, but the server will not confirm the removal.
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+                            .to_string()
+                    }
+                    "GET" => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nns-mutate-marker".to_string()
+                    }
+                    _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                let _ = socket.write_all(response.as_bytes());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("ns-mutjson-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("mutate.json");
+        let err = run(&args(&[
+            "web",
+            "mutate",
+            &format!("http://127.0.0.1:{}/uploads/file.txt", addr.port()),
+            "--policy",
+            "lab",
+            "--format",
+            "json",
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("left a file behind"), "{err}");
+        let doc = std::fs::read_to_string(&out).unwrap();
+        crate::ui::testutil::assert_schema("web-mutate", &doc);
+        assert!(doc.contains("still-present"), "{doc}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,7 +37,7 @@
 //! only enables it outside Safe Mode and with `--jarm`.
 use crate::{core::Gate, fingerprint, sendlog::PacketKind, tls};
 use std::{net::IpAddr, time::Duration};
-use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+use tokio::{io::AsyncReadExt, time::timeout};
 
 /// Cipher suites offered by the "ALL" probes, in the reference's order.
 const ALL: [u16; 69] = [
@@ -590,6 +590,7 @@ pub async fn fingerprint(
             &client_hello(p, &host, &Nonces::fresh()),
             limit,
             &permit,
+            gate,
         )
         .await
         {
@@ -607,12 +608,11 @@ async fn send(
     hello: &[u8],
     limit: Duration,
     permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    gate: &Gate,
 ) -> Reply {
-    let Ok(connected) = timeout(limit, TcpStream::connect((ip, port))).await else {
+    let Some(mut stream) = crate::core::tcp_connect(ip, port, limit, gate).await else {
+        // No connection: the probe got no answer, which is the "0" line, not an empty reply.
         return Reply::Timeout;
-    };
-    let Ok(mut stream) = connected else {
-        return Reply::Nothing;
     };
     if crate::wire::write_all(&mut stream, hello, permit)
         .await

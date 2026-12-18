@@ -79,6 +79,98 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
 }
 
+/// The methods this client is allowed to write into a request line.
+pub const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"];
+
+/// True when `name` is an RFC 7230 token, which is the only shape a header name may take.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z')
+        })
+}
+
+/// Refuses a field value that carries a control byte: CR/LF there is request splitting.
+fn check_value(name: &str, value: &str) -> Result<(), String> {
+    if let Some(c) = value.chars().find(|c| c.is_ascii_control()) {
+        return Err(format!(
+            "the {name} value contains {c:?}: a control byte in a header value is a \
+             request-splitting attempt and is refused"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a header name that is not a token, and a value with a control byte.
+fn check_field(name: &str, value: &str) -> Result<(), String> {
+    if !is_token(name) {
+        return Err(format!(
+            "{name:?} is not a valid header name (RFC 7230 token); refusing to write it into a \
+             request"
+        ));
+    }
+    check_value(name, value)
+}
+
+/// The last check before a request is formatted into bytes.
+///
+/// The request line and the header block are built by string formatting, so a CR/LF or a space that
+/// slipped in from a link or a `Location` would write a second header or a second request. The URL
+/// layer already refuses those bytes; this is the layer that owns the wire, so it checks what it is
+/// about to write rather than trusting its caller.
+fn validate_request(request: &Request) -> Result<(), String> {
+    if !METHODS.contains(&request.method.as_str()) {
+        return Err(format!(
+            "{:?} is not a method this client sends ({}); refusing to write it into a request line",
+            request.method,
+            METHODS.join(", ")
+        ));
+    }
+    if let Some(c) = request
+        .url
+        .request_target()
+        .chars()
+        .find(|c| c.is_ascii_control() || *c == ' ')
+    {
+        return Err(format!(
+            "the request target contains {c:?}, a control character or a space; refusing to write \
+             it into a request line"
+        ));
+    }
+    if let Some(c) = request
+        .url
+        .host_header()
+        .chars()
+        .find(|c| c.is_ascii_control() || *c == ' ')
+    {
+        return Err(format!(
+            "the Host value contains {c:?}, a control character or a space; refusing to write it \
+             into a header"
+        ));
+    }
+    for (name, value) in &request.headers {
+        check_field(name, value)?;
+    }
+    Ok(())
+}
+
 impl Request {
     pub fn get(url: Url) -> Self {
         Self {
@@ -215,16 +307,24 @@ impl Client {
     where
         C: crate::authority::Class,
     {
-        let started = Instant::now();
+        // Nothing is connected, logged or written until the request is known to be one request.
+        validate_request(request)?;
         let url = request.url.clone();
         let secure = url.scheme == Scheme::Https;
-        let mut conn = connect(&url, self.options.timeout, gate).await?;
-        let tls = self.tls(&mut conn, &url).await?;
-        let negotiated_h2 = tls.clone().flatten().as_deref() == Some("h2");
+        // The headers this client generates come from options or the jar, which are not covered by
+        // `validate_request`: check them before the socket is opened, not after.
         let agent = self.options.user_agent.clone().unwrap_or_else(|| {
             "NetworkScope/0.6 (+https://github.com/Sparkz400/network-scope)".into()
         });
-        let cookie = self.jar.header(&url.host, secure);
+        check_value("User-Agent", &agent)?;
+        let cookie = self.jar.header(&url.host, &url.path, secure);
+        if let Some(cookie) = &cookie {
+            check_field("Cookie", cookie)?;
+        }
+        let started = Instant::now();
+        let mut conn = connect(&url, self.options.timeout, gate).await?;
+        let tls = self.tls(&mut conn, &url).await?;
+        let negotiated_h2 = tls.clone().flatten().as_deref() == Some("h2");
         if negotiated_h2 {
             // HTTP/2: the same fields, as a header block instead of a request line.
             let mut fields: Vec<(String, String)> = vec![
@@ -241,6 +341,13 @@ impl Client {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
+            // The pseudo-headers are formatted into the HPACK block just like the rest: check them
+            // here, not only at the URL layer that produced them.
+            check_value(":path", &url.request_target())?;
+            check_value(":authority", &url.host_header())?;
+            for (name, value) in &refs {
+                check_field(name, value)?;
+            }
             let body = request.body.clone().unwrap_or_default();
             gate.wait_for(PacketKind::HttpRequest, url.to_string())
                 .await;
@@ -272,6 +379,7 @@ impl Client {
                 &body,
                 self.options.max_body,
                 self.options.max_headers,
+                self.options.timeout,
                 permit,
             )
             .await?;
@@ -295,8 +403,13 @@ impl Client {
             url.request_target(),
             url.host_header()
         );
+        // Every header that reaches this buffer is checked, including the ones this client
+        // generates itself: a cookie whose value carries a bare LF used to be appended after
+        // `validate_request` and became a second header on the wire.
+        check_value("User-Agent", &agent)?;
         head.push_str(&format!("User-Agent: {agent}\r\nAccept: */*\r\n"));
-        if let Some(cookie) = self.jar.header(&url.host, secure) {
+        if let Some(cookie) = &cookie {
+            check_field("Cookie", cookie)?;
             head.push_str(&format!("Cookie: {cookie}\r\n"));
         }
         for (name, value) in &request.headers {
@@ -378,6 +491,11 @@ impl Client {
                 return Ok(response);
             };
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            // `--no-follow`: the 3xx response *is* the answer the operator asked for, so it is
+            // returned rather than turned into "max_redirects was 0" error.
+            if self.options.max_redirects == 0 {
                 return Ok(response);
             }
             if hops >= self.options.max_redirects {
@@ -587,15 +705,22 @@ async fn read_response(
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok());
-    let data = if chunked {
-        read_to_end(conn, leftover, max_body.saturating_add(64 << 10), deadline).await
+    // Completeness is tracked, not assumed: a body that ended at EOF, at the deadline or at the cap
+    // is not a complete body, and a short read must never be reported as one.
+    let (mut decoded, complete) = if chunked {
+        read_chunked(conn, leftover, max_body.saturating_add(64 << 10), deadline).await
     } else if let Some(len) = content_length {
-        read_until(conn, leftover, len, max_body, deadline).await
+        let (mut data, reached) = read_until(conn, leftover, len, max_body, deadline).await;
+        // More arrived than the length asked for: the rest belongs to a pipelined response.
+        data.truncate(len.min(data.len()));
+        (data, reached)
     } else {
-        read_to_end(conn, leftover, max_body.saturating_add(1), deadline).await
+        // Read to close: EOF *is* the terminator, so only the cap or the deadline makes it short.
+        let (data, stopped) =
+            read_to_end(conn, leftover, max_body.saturating_add(1), deadline).await;
+        (data, !stopped)
     };
-    let mut decoded = if chunked { decode_chunked(&data) } else { data };
-    let mut truncated = false;
+    let mut truncated = !complete;
     if decoded.len() > max_body {
         decoded.truncate(max_body);
         truncated = true;
@@ -604,13 +729,16 @@ async fn read_response(
 }
 
 /// Reads until `data` holds `want` bytes (or the cap, or EOF, or the deadline).
+///
+/// Returns the bytes read and whether `want` was reached; the caller needs the second half to tell a
+/// complete body from one the server cut short.
 async fn read_until(
     conn: &mut Conn,
     mut data: Vec<u8>,
     want: usize,
     cap: usize,
     deadline: Instant,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let target = want.min(cap.saturating_add(1));
     let mut chunk = [0u8; 8192];
     while data.len() < target {
@@ -623,23 +751,35 @@ async fn read_until(
             Ok(Ok(n)) => data.extend_from_slice(&chunk[..n]),
         }
     }
-    data
+    let complete = data.len() >= want;
+    (data, complete)
 }
 
 /// Reads until EOF (or the byte cap, or the deadline).
-async fn read_to_end(conn: &mut Conn, mut data: Vec<u8>, cap: usize, deadline: Instant) -> Vec<u8> {
+///
+/// The flag is true when the read was *stopped* (cap or deadline or an error) rather than ended by
+/// the peer closing its side, which is the only normal termination a read-to-close body has.
+async fn read_to_end(
+    conn: &mut Conn,
+    mut data: Vec<u8>,
+    cap: usize,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
     let mut chunk = [0u8; 8192];
-    while data.len() <= cap {
+    loop {
+        if data.len() > cap {
+            return (data, true);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break;
+            return (data, true);
         }
         match tokio::time::timeout(left, conn.read(&mut chunk)).await {
-            Err(_) | Ok(Err(_)) | Ok(Ok(0)) => break,
+            Err(_) | Ok(Err(_)) => return (data, true),
+            Ok(Ok(0)) => return (data, false),
             Ok(Ok(n)) => data.extend_from_slice(&chunk[..n]),
         }
     }
-    data
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -648,30 +788,108 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Decodes a chunked body, stopping at the first malformed chunk.
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(line_end) = find(data, b"\r\n") {
-        let size_text = String::from_utf8_lossy(&data[..line_end]).to_string();
-        let size_text = size_text.split(';').next().unwrap_or("").trim().to_string();
-        let Ok(size) = usize::from_str_radix(&size_text, 16) else {
-            break;
-        };
-        data = &data[line_end + 2..];
-        if size == 0 {
-            break;
+/// Reads and decodes a chunked body, stopping as soon as the terminating 0-size chunk arrives.
+///
+/// The flag is false when the terminator was not seen: EOF, the cap, a malformed chunk and the
+/// deadline all leave the body short, and the caller must report it as truncated. Stopping at the
+/// terminator matters because a peer that ignores `Connection: close` would otherwise keep the read
+/// waiting for a close that never comes — and a body that did finish would be misreported as short.
+async fn read_chunked(
+    conn: &mut Conn,
+    leftover: Vec<u8>,
+    cap: usize,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
+    let mut decoder = Chunked::default();
+    let mut raw = leftover.len();
+    let mut complete = decoder.feed(&leftover);
+    let mut chunk = [0u8; 8192];
+    loop {
+        if complete {
+            return (decoder.out, true);
         }
-        if data.len() < size {
-            out.extend_from_slice(data);
-            break;
+        if decoder.broken || raw > cap {
+            return (decoder.out, false);
         }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (decoder.out, false);
+        }
+        match tokio::time::timeout(left, conn.read(&mut chunk)).await {
+            Err(_) | Ok(Err(_)) | Ok(Ok(0)) => return (decoder.out, false),
+            Ok(Ok(n)) => {
+                raw += n;
+                complete = decoder.feed(&chunk[..n]);
+            }
         }
     }
-    out
+}
+
+/// The incremental chunked decoder behind [`read_chunked`].
+#[derive(Default)]
+struct Chunked {
+    /// The decoded body so far.
+    out: Vec<u8>,
+    /// Raw bytes from the current chunk header on: everything before it was decoded and dropped.
+    pending: Vec<u8>,
+    /// A malformed chunk size: nothing after it can be decoded.
+    broken: bool,
+    /// The terminating 0-size chunk was seen.
+    done: bool,
+}
+
+impl Chunked {
+    /// Consumes what it can of `data`. True when the terminating 0-size chunk has been seen.
+    fn feed(&mut self, data: &[u8]) -> bool {
+        if self.done {
+            return true;
+        }
+        if self.broken {
+            return false;
+        }
+        self.pending.extend_from_slice(data);
+        let mut at = 0usize;
+        while let Some(line_end) = find(&self.pending[at..], b"\r\n").map(|i| at + i) {
+            let size_text = String::from_utf8_lossy(&self.pending[at..line_end]).to_string();
+            let size_text = size_text.split(';').next().unwrap_or("").trim().to_string();
+            let Ok(size) = usize::from_str_radix(&size_text, 16) else {
+                self.broken = true;
+                break;
+            };
+            let body_start = line_end + 2;
+            if size == 0 {
+                self.done = true;
+                at = body_start;
+                break;
+            }
+            let Some(body_end) = body_start.checked_add(size) else {
+                self.broken = true;
+                break;
+            };
+            if self.pending.len() < body_end {
+                break;
+            }
+            self.out
+                .extend_from_slice(&self.pending[body_start..body_end]);
+            at = if self.pending[body_end..].starts_with(b"\r\n") {
+                body_end + 2
+            } else {
+                body_end
+            };
+        }
+        if at > 0 {
+            self.pending.drain(..at);
+        }
+        self.done || self.broken
+    }
+}
+
+/// Decodes a complete chunked buffer; the flag reports whether its terminator was there.
+#[cfg(test)]
+fn decode_chunked(data: &[u8]) -> (Vec<u8>, bool) {
+    let mut decoder = Chunked::default();
+    decoder.feed(data);
+    (decoder.out, decoder.done)
 }
 
 #[cfg(test)]
@@ -868,6 +1086,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cookie_with_a_control_byte_never_reaches_the_next_request() {
+        // The server answers with a `Set-Cookie` whose value carries a bare LF. If the jar kept it,
+        // the next request would go out with an injected header line.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut first, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = first.read(&mut buf).await;
+            let _ = first
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc\nX-Injected: yes\r\n\
+                      Content-Length: 2\r\n\r\nok",
+                )
+                .await;
+            let Ok((mut second, _)) = listener.accept().await else {
+                return;
+            };
+            let n = second.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let mut client = client();
+        client
+            .fetch(&Request::get(url.clone()), &gate, &permit(&mut cx))
+            .await
+            .unwrap();
+        client
+            .fetch(&Request::get(url), &gate, &permit(&mut cx))
+            .await
+            .unwrap();
+        let seen = rx.await.unwrap();
+        assert!(!seen.contains("X-Injected"), "header injection: {seen:?}");
+        assert!(!seen.contains("Cookie: sid=abc\n"), "{seen:?}");
+        assert!(client.jar.is_empty(), "the hostile cookie was stored");
+    }
+
+    #[tokio::test]
+    async fn a_user_agent_with_a_control_byte_is_refused() {
+        let addr = serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let options = Options {
+            user_agent: Some("probe\r\nX-Injected: yes".into()),
+            ..Options::default()
+        };
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let err = Client::new(options)
+            .fetch(&Request::get(url), &gate, &permit(&mut cx))
+            .await
+            .unwrap_err();
+        assert!(err.contains("User-Agent"), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_post_carries_its_body_and_length() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -906,8 +1193,205 @@ mod tests {
 
     #[test]
     fn chunked_decoding_stops_at_a_malformed_chunk() {
-        assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"), b"abc");
-        assert_eq!(decode_chunked(b"3\r\nabc"), b"abc");
-        assert_eq!(decode_chunked(b"zz\r\nabc"), b"");
+        assert_eq!(
+            decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"),
+            (b"abc".to_vec(), true)
+        );
+        // No terminating chunk: the data is there, but the body is short.
+        assert_eq!(decode_chunked(b"3\r\nabc"), (b"abc".to_vec(), false));
+        assert_eq!(decode_chunked(b"zz\r\nabc"), (Vec::new(), false));
+        assert_eq!(decode_chunked(b"0\r\n\r\n"), (Vec::new(), true));
+    }
+
+    #[test]
+    fn the_request_validator_refuses_what_it_cannot_write() {
+        let url = Url::parse("http://h.example/").unwrap();
+        assert!(validate_request(&Request::get(url.clone())).is_ok());
+        let mut unknown = Request::get(url.clone());
+        unknown.method = "TRACE".into();
+        assert!(validate_request(&unknown).is_err(), "an unknown method");
+        assert!(
+            validate_request(&Request::get(url.clone()).header("Bad Name", "v")).is_err(),
+            "a header name with a space"
+        );
+        assert!(
+            validate_request(&Request::get(url.clone()).header("X", "a\r\nb")).is_err(),
+            "a header value with CRLF"
+        );
+        assert!(validate_request(&Request::get(url).header("X-Ok", "fine")).is_ok());
+    }
+
+    /// A one-shot server that also counts the connections it accepted.
+    async fn serve_counting(
+        response: &'static str,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_short_content_length_body_is_truncated() {
+        let addr = serve("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789").await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let response = client()
+            .fetch(&Request::get(url), &gate, &permit(&mut cx))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"0123456789");
+        assert!(
+            response.truncated,
+            "a body shorter than its Content-Length is not a complete body"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_without_its_terminator_is_truncated() {
+        let addr =
+            serve("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let response = client()
+            .fetch(&Request::get(url), &gate, &permit(&mut cx))
+            .await
+            .unwrap();
+        assert_eq!(response.body, b"hello");
+        assert!(
+            response.truncated,
+            "a chunked body without a 0-size chunk did not finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_past_the_content_length_are_trimmed() {
+        let addr = serve("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA").await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let response = client()
+            .fetch(&Request::get(url), &gate, &permit(&mut cx))
+            .await
+            .unwrap();
+        assert_eq!(response.body, b"hello");
+        assert!(
+            !response.truncated,
+            "the body arrived in full; the extra bytes are not part of it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_returned_when_following_is_disabled() {
+        let addr = serve(
+            "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.example/\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let mut client = client();
+        client.options.max_redirects = 0;
+        let response = client
+            .follow(&url, &gate, &permit(&mut cx), &|candidate: &Url| {
+                candidate.host == "127.0.0.1"
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status, 302,
+            "--no-follow returns the redirect itself"
+        );
+        assert_eq!(
+            response.header("location"),
+            Some("http://elsewhere.example/"),
+            "the Location header is part of the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_control_byte_is_refused_before_a_connection_is_opened() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).unwrap();
+        let hostile = Request::get(url.clone()).header("X-Test", "one\r\nInjected: yes");
+        let err = client()
+            .fetch(&hostile, &gate, &permit(&mut cx))
+            .await
+            .unwrap_err();
+        assert!(err.contains("control byte"), "{err}");
+        let mut smuggled_method = Request::get(url);
+        smuggled_method.method = "GET\r\nX-Injected: yes".into();
+        assert!(
+            client()
+                .fetch(&smuggled_method, &gate, &permit(&mut cx))
+                .await
+                .is_err()
+        );
+        // Nothing was written because nothing was even connected.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "a refused request must not open a connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_location_with_a_control_byte_is_refused_and_nothing_is_followed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let addr = serve_counting(
+            "HTTP/1.1 302 Found\r\nLocation: /next\nInjected: yes\r\nContent-Length: 0\r\n\r\n",
+            accepted.clone(),
+        )
+        .await;
+        let gate = gate();
+        let mut cx = Cx::new(
+            &gate,
+            Lease::unbounded(&crate::policy::Policy::default().resolve()),
+        );
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let err = client()
+            .follow(&url, &gate, &permit(&mut cx), &|_: &Url| true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("control character"), "{err}");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the redirect carrying the control byte was not followed"
+        );
     }
 }

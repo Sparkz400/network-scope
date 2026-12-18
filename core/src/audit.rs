@@ -464,7 +464,9 @@ fn identity_finding(host: &Host) -> Option<Finding> {
             let k = k.to_lowercase();
             k.contains("domain") || k.contains("realm") || k.contains("workgroup")
         })
-        .map(|(k, v)| format!("{k}={v}"))?;
+        // The key and value came from the device (a banner, an NTLM field). The report is a line-
+        // oriented sink, so a control character here could reorder or forge a line.
+        .map(|(k, v)| format!("{}={}", crate::text::escape(k), crate::text::escape(v)))?;
     Some(Finding {
         host: host.ip.to_string(),
         kind: Kind::Tier0,

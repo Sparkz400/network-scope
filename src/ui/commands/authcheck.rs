@@ -9,15 +9,14 @@
 //! Passwords never come from the command line: `--password-env` names the variable, and a
 //! credential file is read from disk. The report names principals only.
 use crate::{
-    auth::{self, Lockout, SprayOptions, ldap},
+    auth::{self, SprayOptions, ldap},
     authority::{self, Elicit},
-    core::Gate,
     creds::{Credential, Creds, Secret},
     policy::{self, Hazard},
     ui::{
         Ctx,
         args::{number, policy_from_options},
-        output,
+        guard, output,
     },
 };
 
@@ -65,28 +64,48 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
         Protocol::Ldap => ldap_target.address(),
         Protocol::Smb => smb_target.address(),
     };
+    let target_host = match protocol {
+        Protocol::Ldap => ldap_target.host.clone(),
+        Protocol::Smb => smb_target.host.clone(),
+    };
     let creds = load_credentials(ctx)?;
-    let lockout = lockout_from_options(ctx)?;
+    let lockout = auth::lockout_from(
+        ctx.opts.get("lockout-threshold").map(String::as_str),
+        ctx.opts.get("lockout-window").map(String::as_str),
+    )?;
     // `--attempts` is per account; the total budget is what the whole list may spend, capped so a
     // mistake cannot turn into a campaign.
     let per_account = number(&ctx.opts, "attempts", 1u32)?.max(1);
+    // Repeated attempts against one account are only safe when the lockout window is known: this
+    // program does not track the window across runs, so it refuses to spread attempts through one it
+    // was not told about. A single attempt stays available without the flag.
+    auth::require_window_for_repeats(lockout.as_ref(), per_account)?;
     let options = SprayOptions {
         per_account,
         total: per_account
             .saturating_mul(creds.len() as u32)
             .clamp(1, 10_000),
     };
-    let plan = auth::preflight(lockout, creds.len(), options).map_err(|r| r.explain())?;
-
     let effective = policy_from_options(&ctx.opts)?.resolve();
-    if let Err(denial) = effective.allows(protocol.technique()) {
-        return Err(denial.explain(protocol.technique(), effective.ceiling));
+    // The policy dial first (a run without credentials refuses an authenticated technique), then the
+    // D7 lockout arithmetic — the same preflight every credentialed command uses.
+    let plan = auth::preflight_credentialed(
+        lockout,
+        protocol.technique(),
+        &effective,
+        creds.len(),
+        options,
+    )?;
+    // An authenticated check is traffic to the host: it goes through the scope guard before any
+    // credential is sent (ROADMAP H54).
+    if !guard::enforce_hosts(ctx, &[target_host])? {
+        return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
-    let gate = Gate::unlimited();
+    let gate = crate::ui::args::gate_from_options(&ctx.opts)?;
     let sent = gate.log().clone();
 
     let mut lines = vec![format!(
@@ -108,6 +127,9 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
     let mut ledger = plan.ledger();
     let mut valid = 0;
     let mut last_valid = String::new();
+    let mut accounts: Vec<String> = creds.items().iter().map(ledger_key).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
     for credential in creds.items() {
         if spray && valid > 0 && stop_on_success {
             lines.push(format!(
@@ -115,7 +137,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
             ));
             break;
         }
-        if let Err(refusal) = ledger.record(&credential.account_key()) {
+        if let Err(refusal) = ledger.record(&ledger_key(credential)) {
             lines.push(format!(
                 "  {}: not attempted ({})",
                 credential.principal(),
@@ -131,7 +153,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
         let timeout = std::time::Duration::from_millis(
             number(&ctx.opts, "timeout", 5_000u64)?.clamp(100, 120_000),
         );
-        let (outcome, conclusive, description) = match protocol {
+        let (outcome, conclusive, locked, description) = match protocol {
             Protocol::Ldap => {
                 let name = ldap_name(credential);
                 let bind = runtime.block_on(ldap::bind(
@@ -145,6 +167,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
                 (
                     matches!(bind, ldap::Bind::Success),
                     bind.is_conclusive(),
+                    matches!(bind, ldap::Bind::AccountLocked),
                     bind.describe(),
                 )
             }
@@ -162,6 +185,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
                 (
                     matches!(login, auth::smb::Login::Success),
                     login.is_conclusive(),
+                    matches!(login, auth::smb::Login::AccountLocked),
                     login.describe(),
                 )
             }
@@ -177,6 +201,15 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
             ledger.total(),
             plan.total
         ));
+        // A locked account is the one answer a spray must never continue past: every further
+        // attempt deepens the lockout the preflight exists to avoid.
+        if locked {
+            lines.push(format!(
+                "  stopped: {} is locked out; the remaining attempts would only deepen the lockout",
+                credential.principal()
+            ));
+            break;
+        }
         // An inconclusive answer says something about the network, not the credential: a spray
         // that kept going would spend its budget learning nothing, so it stops and says why.
         if spray && !conclusive {
@@ -193,7 +226,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
         valid,
         creds.len(),
         ledger.total(),
-        creds.accounts().len()
+        accounts.len()
     ));
     // The attempt itself is a detection event, so the sent log is shown when it was asked for.
     if ctx.opts.contains_key("sent-log") {
@@ -210,6 +243,7 @@ fn load_credentials(ctx: &Ctx) -> Result<Creds, String> {
         if creds.is_empty() {
             return Err(format!("{path} contains no credentials"));
         }
+        refuse_empty_passwords(&creds)?;
         return Ok(creds);
     }
     let user = ctx
@@ -224,6 +258,9 @@ fn load_credentials(ctx: &Ctx) -> Result<Creds, String> {
     let password = std::env::var(env_name).map_err(|_| {
         format!("The password must be in the environment variable {env_name} (never on the command line)")
     })?;
+    if password.is_empty() {
+        return Err(auth::ldap::EMPTY_PASSWORD.into());
+    }
     let (domain, account) = match user.split_once('\\') {
         Some((domain, account)) if !domain.is_empty() && !account.is_empty() => {
             (Some(domain.to_string()), account.to_string())
@@ -237,37 +274,62 @@ fn load_credentials(ctx: &Ctx) -> Result<Creds, String> {
     }]))
 }
 
-fn lockout_from_options(ctx: &Ctx) -> Result<Option<Lockout>, String> {
-    // D7: an unknown lockout policy means no attempts. The operator asserts the numbers, and the
-    // absence of the flag is a refusal, not a default.
-    let Some(threshold) = ctx.opts.get("lockout-threshold") else {
-        return Ok(None);
-    };
-    let threshold: u32 = threshold.parse().map_err(
-        |_| "Invalid --lockout-threshold (a number; 0 means the domain disables lockout)",
-    )?;
-    let window = number(&ctx.opts, "lockout-window", 0u32)?;
-    Ok(Some(Lockout::asserted(
-        (threshold != 0).then_some(threshold),
-        (window != 0).then_some(window),
-    )))
+/// Refuses a credential file line whose password is empty.
+///
+/// An empty password with a user name is an unauthenticated bind (RFC 4513 §5.1.2): servers often
+/// accept it without checking anything, so it can never be evidence that the credential is valid.
+fn refuse_empty_passwords(creds: &Creds) -> Result<(), String> {
+    if creds
+        .items()
+        .iter()
+        .any(|credential| credential.password.is_empty() && !credential.user.is_empty())
+    {
+        return Err(auth::ldap::EMPTY_PASSWORD.into());
+    }
+    Ok(())
 }
 
-/// The name an LDAP bind uses: a full DN is passed through, `DOMAIN\user` becomes `user@DOMAIN`,
-/// and a bare user name stays as typed.
+/// The name an LDAP bind uses.
+///
+/// A full DN is passed through untouched. A down-level `DOMAIN\user` is passed through verbatim as
+/// well: Active Directory accepts it for a simple bind whether `DOMAIN` is a NetBIOS name or a DNS
+/// domain, while rewriting it to `user@DOMAIN` is only valid for a DNS suffix — and is rejected for
+/// a NetBIOS one. A bare user name stays as typed.
 fn ldap_name(credential: &Credential) -> String {
     if credential.user.contains('=') && credential.user.contains(',') {
         return credential.user.clone();
     }
     match &credential.domain {
-        Some(domain) if !domain.is_empty() => format!("{}@{}", credential.user, domain),
+        Some(domain) if !domain.is_empty() => format!("{}\\{}", domain, credential.user),
         _ => credential.user.clone(),
     }
 }
 
+/// The key the lockout ledger counts one attempt under.
+///
+/// The credential's own `account_key` keeps `DOMAIN\user` and a UPN apart. The domain, however,
+/// tests one account however it is spelled, so:
+///
+/// - `alice@corp.local` and `alice@elsewhere` both count as `alice` (the realm is not the account);
+/// - `DOMAIN\alice` stays `domain\alice`, lower-cased;
+/// - a full DN (`CN=…,DC=…`) is its own key: `CN` is not reliably the `sAMAccountName`, and guessing
+///   a name from it could let a spray treat one account as two (or two as one).
+fn ledger_key(credential: &Credential) -> String {
+    let principal = credential.principal();
+    if principal.contains('=') && principal.contains(',') {
+        return principal.to_lowercase();
+    }
+    if let Some((local, _realm)) = principal.split_once('@') {
+        return local.to_lowercase();
+    }
+    principal.to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::ui::{run, testutil::args};
+    use super::{ldap_name, ledger_key};
+    use crate::creds::{Credential, Secret};
+    use crate::ui::{ExitCode, run, testutil::args};
 
     #[test]
     fn an_unknown_lockout_policy_refuses_before_any_traffic() {
@@ -354,6 +416,8 @@ mod tests {
             "NS_TEST_AUTH_PW",
             "--lockout-threshold",
             "5",
+            "--scope",
+            "127.0.0.0/8",
             "--timeout",
             "200",
             "--output",
@@ -384,6 +448,8 @@ mod tests {
             "NS_TEST_AUTH_PW",
             "--lockout-threshold",
             "5",
+            "--scope",
+            "127.0.0.0/8",
             "--output",
             out.to_str().unwrap(),
         ]))
@@ -423,11 +489,31 @@ mod tests {
         Some((name, password))
     }
 
-    /// Starts a mock LDAP server in a background thread that answers via `decide(name, password)`.
-    fn mock_ldap(
-        decide: impl Fn(&str, &str) -> u8 + Send + 'static,
+    /// The short `BindResponse` a mock uses for a result code.
+    fn simple_response(code: u8) -> Vec<u8> {
+        vec![
+            0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, code, 0x04, 0x00, 0x04, 0x00,
+        ]
+    }
+
+    /// The AD answer for a locked account: result 49 plus the `data 775` sub-code.
+    fn locked_response() -> Vec<u8> {
+        let diagnostic = b"80090308: LdapErr: DSID-0C09044E, comment: AcceptSecurityContext error, data 775, v2580";
+        assert!(diagnostic.len() < 0x80);
+        let mut op = vec![0x0a, 0x01, 0x31, 0x04, 0x00, 0x04, diagnostic.len() as u8];
+        op.extend_from_slice(diagnostic);
+        let mut message = vec![0x02, 0x01, 0x01, 0x61, op.len() as u8];
+        message.extend(op);
+        let mut out = vec![0x30, message.len() as u8];
+        out.extend(message);
+        out
+    }
+
+    /// Starts a mock LDAP server whose response is built from the parsed bind.
+    fn mock_ldap_with(
+        respond: impl Fn(&str, &str) -> Vec<u8> + Send + 'static,
     ) -> (std::net::SocketAddr, std::sync::mpsc::Sender<()>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -444,14 +530,14 @@ mod tests {
                         socket
                             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                             .unwrap();
-                        let mut buf = [0u8; 1024];
-                        let n = socket.read(&mut buf).unwrap_or(0);
-                        let code = parse_bind(&buf[..n])
-                            .map_or(49, |(name, password)| decide(&name, &password));
-                        let response = vec![
-                            0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, code, 0x04, 0x00,
-                            0x04, 0x00,
-                        ];
+                        // Read the whole BER message: a message split over two segments used to be
+                        // parsed as a failure, and the mock then closed with unread data, which is
+                        // a RST on Windows and made the spray report an inconclusive attempt.
+                        let message = read_ber(&mut socket);
+                        let response = parse_bind(&message).map_or_else(
+                            || simple_response(49),
+                            |(name, password)| respond(&name, &password),
+                        );
                         let _ = socket.write_all(&response);
                         handled += 1;
                         // Keep serving while a spray is in progress; stop when it goes quiet.
@@ -464,6 +550,45 @@ mod tests {
             }
         });
         (addr, tx)
+    }
+
+    /// Reads one complete BER message (tag, length, body); empty on EOF or timeout.
+    fn read_ber(socket: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let mut head = [0u8; 2];
+        if socket.read_exact(&mut head).is_err() {
+            return out;
+        }
+        out.extend_from_slice(&head);
+        let mut len = usize::from(head[1]);
+        if head[1] & 0x80 != 0 {
+            let n = len & 0x7f;
+            if n == 0 || n > 4 {
+                return out;
+            }
+            let mut bytes = [0u8; 4];
+            if socket.read_exact(&mut bytes[..n]).is_err() {
+                return out;
+            }
+            out.extend_from_slice(&bytes[..n]);
+            len = bytes[..n]
+                .iter()
+                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+        }
+        let mut body = vec![0u8; len];
+        if socket.read_exact(&mut body).is_err() {
+            return out;
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Starts a mock LDAP server in a background thread that answers via `decide(name, password)`.
+    fn mock_ldap(
+        decide: impl Fn(&str, &str) -> u8 + Send + 'static,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Sender<()>) {
+        mock_ldap_with(move |name, password| simple_response(decide(name, password)))
     }
 
     fn write_creds(dir: &std::path::Path, lines: &str) -> std::path::PathBuf {
@@ -488,6 +613,8 @@ mod tests {
             "--spray",
             "--lockout-threshold",
             "5",
+            "--scope",
+            "127.0.0.0/8",
             "--output",
             out.to_str().unwrap(),
         ]))
@@ -517,6 +644,8 @@ mod tests {
             "--spray",
             "--lockout-threshold",
             "5",
+            "--scope",
+            "127.0.0.0/8",
             "--output",
             out.to_str().unwrap(),
         ]))
@@ -545,5 +674,334 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("--spray"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn credential(user: &str, domain: Option<&str>) -> Credential {
+        Credential {
+            user: user.into(),
+            domain: domain.map(str::to_string),
+            password: Secret::new("x"),
+        }
+    }
+
+    #[test]
+    fn a_down_level_domain_is_passed_through_and_a_dn_is_untouched() {
+        // AD accepts DOMAIN\user for a simple bind even when DOMAIN is a NetBIOS name; rewriting
+        // it to user@DOMAIN is what AD rejects for a NetBIOS domain.
+        assert_eq!(ldap_name(&credential("alice", Some("CORP"))), "CORP\\alice");
+        assert_eq!(
+            ldap_name(&credential("alice", Some("corp.local"))),
+            "corp.local\\alice"
+        );
+        // A bare UPN is already what the user meant.
+        assert_eq!(
+            ldap_name(&credential("alice@corp.local", None)),
+            "alice@corp.local"
+        );
+        // A full DN is not re-written.
+        let dn = "CN=alice,OU=Users,DC=corp,DC=local";
+        assert_eq!(ldap_name(&credential(dn, None)), dn);
+    }
+
+    #[test]
+    fn the_lockout_ledger_counts_a_upn_against_its_local_account() {
+        assert_eq!(
+            ledger_key(&credential("alice", Some("CORP"))),
+            "corp\\alice"
+        );
+        assert_eq!(
+            ledger_key(&credential("Alice@corp.local", None)),
+            "alice",
+            "the realm is not part of the account"
+        );
+        assert_eq!(
+            ledger_key(&credential("alice@elsewhere.example", None)),
+            "alice"
+        );
+        // A DN is its own key: its CN is not reliably the account name, so no name is guessed.
+        assert_eq!(
+            ledger_key(&credential("CN=Alice,OU=Users,DC=corp", None)),
+            "cn=alice,ou=users,dc=corp"
+        );
+        assert_eq!(ledger_key(&credential("Bob", None)), "bob");
+    }
+
+    #[test]
+    fn two_upns_for_one_account_are_tried_once() {
+        let (addr, stop) = mock_ldap(|_name, _password| 49);
+        let dir = std::env::temp_dir().join(format!("ns-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = write_creds(&dir, "alice@corp.local:wrong\nalice@other.local:wrong\n");
+        let out = dir.join("alias.txt");
+        run(&args(&[
+            "auth-check",
+            "--target",
+            &format!("127.0.0.1:{}", addr.port()),
+            "--creds",
+            creds.to_str().unwrap(),
+            "--spray",
+            "--lockout-threshold",
+            "5",
+            "--scope",
+            "127.0.0.0/8",
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("not attempted"), "{text}");
+        assert!(text.contains("already has 1 attempt"), "{text}");
+        assert!(text.contains("1 attempt(s) sent"), "{text}");
+        let _ = stop.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_locked_account_stops_the_spray_and_says_so() {
+        let (addr, stop) = mock_ldap_with(|_name, _password| locked_response());
+        let dir = std::env::temp_dir().join(format!("ns-spray-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = write_creds(&dir, "alice:wrong\nbob:wrong\n");
+        let out = dir.join("locked.txt");
+        run(&args(&[
+            "auth-check",
+            "--target",
+            &format!("127.0.0.1:{}", addr.port()),
+            "--creds",
+            creds.to_str().unwrap(),
+            "--spray",
+            "--lockout-threshold",
+            "5",
+            "--scope",
+            "127.0.0.0/8",
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("locked out"), "{text}");
+        assert!(text.contains("stopped:"), "{text}");
+        assert!(
+            !text.contains("bob:"),
+            "the spray must stop before the next account: {text}"
+        );
+        assert!(text.contains("1 attempt(s) sent"), "{text}");
+        let _ = stop.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_password_from_the_environment_is_refused() {
+        // SAFETY: this test name is only read by this test.
+        unsafe { std::env::set_var("NS_TEST_EMPTY_PW", "") };
+        let err = run(&args(&[
+            "auth-check",
+            "--target",
+            "127.0.0.1:1",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_EMPTY_PW",
+            "--lockout-threshold",
+            "5",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("unauthenticated bind"), "{err}");
+        assert!(err.contains("refusing"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_password_from_a_credential_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ns-empty-pw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = write_creds(&dir, "alice:\n");
+        let err = run(&args(&[
+            "auth-check",
+            "--target",
+            "127.0.0.1:1",
+            "--creds",
+            creds.to_str().unwrap(),
+            "--lockout-threshold",
+            "5",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("unauthenticated bind"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_credential_dial_refuses_an_authenticated_check() {
+        unsafe { std::env::set_var("NS_TEST_AUTH_PW", "hunter2") };
+        let err = run(&args(&[
+            "auth-check",
+            "--target",
+            "127.0.0.1:1",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_AUTH_PW",
+            "--lockout-threshold",
+            "5",
+            "--no-credentials",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("needs credentials"), "{err}");
+        assert!(err.contains("--credentials"), "{err}");
+    }
+
+    #[test]
+    fn repeated_attempts_without_a_lockout_window_are_refused() {
+        unsafe { std::env::set_var("NS_TEST_AUTH_PW", "hunter2") };
+        let err = run(&args(&[
+            "auth-check",
+            "--target",
+            "127.0.0.1:1",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_AUTH_PW",
+            "--lockout-threshold",
+            "5",
+            "--attempts",
+            "2",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--lockout-window"), "{err}");
+        assert!(err.contains("one attempt per account"), "{err}");
+    }
+
+    /// Starts a mock SMB2 server that accepts the credential and answers STATUS_ACCOUNT_LOCKED_OUT.
+    ///
+    /// It follows the real exchange: NEGOTIATE, an NTLM challenge to the first SESSION_SETUP, and a
+    /// locked status to the Type 3. The credential is never verified, which is the point: the status
+    /// alone must stop the spray.
+    fn mock_smb_locked() -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        fn read_frame(socket: &mut std::net::TcpStream) -> bool {
+            let mut length = [0u8; 4];
+            if socket.read_exact(&mut length).is_err() {
+                return false;
+            }
+            let len = u32::from_be_bytes([0, length[1], length[2], length[3]]) as usize;
+            let mut body = vec![0u8; len];
+            socket.read_exact(&mut body).is_ok()
+        }
+        fn frame(status: u32, session_id: u64, security: Option<&[u8]>) -> Vec<u8> {
+            let mut m = vec![0xFE, b'S', b'M', b'B'];
+            m.extend(64u16.to_le_bytes());
+            m.extend([0u8; 2]);
+            m.extend(status.to_le_bytes());
+            m.extend(1u16.to_le_bytes()); // command: SESSION_SETUP
+            m.extend(1u16.to_le_bytes());
+            m.extend([0u8; 12]);
+            m.extend([0u8; 16]);
+            m.extend(session_id.to_le_bytes());
+            m.extend([0u8; 16]);
+            if let Some(token) = security {
+                m.extend(9u16.to_le_bytes());
+                m.push(0);
+                m.push(1);
+                m.extend([0u8; 4]);
+                m.extend([0u8; 4]);
+                m.extend(72u16.to_le_bytes()); // security buffer offset
+                m.extend((token.len() as u16).to_le_bytes());
+                m.extend([0u8; 8]);
+                m.extend(token);
+            }
+            let mut out = vec![0];
+            out.extend(&(m.len() as u32).to_be_bytes()[1..]);
+            out.extend(m);
+            out
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            // NEGOTIATE.
+            if !read_frame(&mut socket) {
+                return;
+            }
+            let _ = socket.write_all(&frame(0, 0, None));
+            // SESSION_SETUP 1: the NTLM challenge.
+            if !read_frame(&mut socket) {
+                return;
+            }
+            let mut challenge = b"NTLMSSP\0".to_vec();
+            challenge.extend(2u32.to_le_bytes());
+            challenge.extend([0u8; 8]);
+            challenge.extend(0xE208_8205u32.to_le_bytes());
+            challenge.extend([0x5Au8; 8]);
+            challenge.extend([0u8; 16]);
+            let _ = socket.write_all(&frame(0xC000_0016, 7, Some(&challenge)));
+            // SESSION_SETUP 2: the credential is locked, whatever it was.
+            if !read_frame(&mut socket) {
+                return;
+            }
+            let _ = socket.write_all(&frame(0xC000_0234, 7, None));
+        });
+        addr
+    }
+
+    #[test]
+    fn an_smb_locked_account_stops_the_spray() {
+        let addr = mock_smb_locked();
+        let dir = std::env::temp_dir().join(format!("ns-smb-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = write_creds(&dir, "alice:wrong\nbob:wrong\n");
+        let out = dir.join("smb-locked.txt");
+        run(&args(&[
+            "auth-check",
+            "--protocol",
+            "smb",
+            "--target",
+            &format!("127.0.0.1:{}", addr.port()),
+            "--creds",
+            creds.to_str().unwrap(),
+            "--spray",
+            "--lockout-threshold",
+            "5",
+            "--scope",
+            "127.0.0.0/8",
+            "--timeout",
+            "2000",
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("locked out"), "{text}");
+        assert!(text.contains("stopped:"), "{text}");
+        assert!(
+            !text.contains("bob:"),
+            "the spray must stop before the next account: {text}"
+        );
+        assert!(text.contains("1 attempt(s) sent"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_public_target_is_refused_by_the_scope_guard_before_any_bind() {
+        unsafe { std::env::set_var("NS_TEST_AUTH_PW", "hunter2") };
+        let status = run(&args(&[
+            "auth-check",
+            "--target",
+            "8.8.8.8",
+            "--user",
+            "alice",
+            "--password-env",
+            "NS_TEST_AUTH_PW",
+            "--lockout-threshold",
+            "5",
+            "--scope",
+            "10.0.0.0/8",
+        ]))
+        .unwrap();
+        assert_eq!(status, ExitCode::Refused);
+        assert_eq!(status.code(), 2);
     }
 }

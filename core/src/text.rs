@@ -87,7 +87,17 @@ impl fmt::Debug for DeviceText {
 /// It has no constructor from network data on purpose. A module that wants to promote a device
 /// string has to write down why; nothing does, and a test in [`crate::identity`] keeps the one
 /// declared-name construction site honest.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+///
+/// It deliberately has **no `Deserialize`**: a deserialized `String` is a string from wherever the
+/// document came from, and allowing it to become operator text would reopen the very barrier the
+/// type exists for.
+///
+/// ```compile_fail
+/// use network_scope_core::text::OperatorText;
+/// // OperatorText is Serialize only: this must not compile.
+/// let _: OperatorText = serde_json::from_str("\"gw-01\"").unwrap();
+/// ```
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct OperatorText(String);
 
@@ -134,12 +144,7 @@ pub fn escape(text: &str) -> String {
             // A backtick starts command substitution in a shell and a code span in Markdown; in a
             // banner it has no business being printable.
             '`' => out.push_str("\\x60"),
-            '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{feff}' => {}
+            c if is_invisible(c) => {}
             c if c.is_control() => {
                 let code = u32::from(c);
                 if code <= 0xff {
@@ -184,8 +189,18 @@ fn normalize(raw: &str, max: usize) -> String {
 
 fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        | '\u{2028}' | '\u{2029}' | '\u{feff}')
+        // Soft hyphen, Arabic letter mark, Mongolian vowel separator: invisible in every
+        // renderer, never meaningful in a name or a banner.
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        // Zero-width and bidi controls.
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        // Line and paragraph separators, BOM, interlinear annotation.
+        | '\u{2028}' | '\u{2029}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}')
 }
 
 /// Banners that have been used to attack log lines, terminals, reports and models. Shared with the
@@ -296,5 +311,38 @@ mod tests {
         assert_eq!(DeviceText::new("  gw-01  ").as_str(), "gw-01");
         assert_eq!(DeviceText::new("g\u{feff}w").as_str(), "gw");
         assert_eq!(DeviceText::new("\r\n").as_str(), "");
+    }
+
+    #[test]
+    fn every_bidi_and_invisible_character_is_stripped() {
+        // Soft hyphen, Arabic letter mark, Mongolian vowel separator, word joiner, the invisible
+        // operators, bidi isolates and interlinear annotation: all invisible, none meaningful.
+        for invisible in [
+            '\u{00ad}', '\u{061c}', '\u{180e}', '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}',
+            '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}',
+            '\u{202a}', '\u{202e}', '\u{2028}', '\u{2029}', '\u{feff}', '\u{fff9}', '\u{fffb}',
+        ] {
+            let hostile = format!("a{invisible}b");
+            assert_eq!(
+                escape(&hostile),
+                "ab",
+                "escape must drop U+{:04X}",
+                invisible as u32
+            );
+            assert_eq!(
+                DeviceText::new(&hostile).as_str(),
+                "ab",
+                "normalize must drop U+{:04X}",
+                invisible as u32
+            );
+        }
+    }
+
+    #[test]
+    fn operator_text_serialises_but_has_no_deserialiser() {
+        let operator = OperatorText::from_operator("gw-01");
+        assert_eq!(serde_json::to_string(&operator).unwrap(), "\"gw-01\"");
+        // The `compile_fail` doctest on `OperatorText` is the machine-checked other half: a
+        // deserialized string cannot be turned back into operator text.
     }
 }

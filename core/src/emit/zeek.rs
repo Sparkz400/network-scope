@@ -6,7 +6,7 @@
 //! ports and volumes without any custom script. What it does not give is the payload, so the
 //! signature below is what turns "something connected to 6379" into "the Network Scope redis
 //! probe ran".
-use super::Emission;
+use super::{Emission, NameTarget, name_for};
 
 /// A Zeek signature declaration for one emission. A payload-less emission still gets a signature
 /// (the port and protocol), because that is what the operator can actually match on.
@@ -18,7 +18,9 @@ pub fn signature(emission: &Emission) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let name = emission.probe.replace(['"', '\\'], "_").to_string();
+    // User input from a probe file: one printable line, with what a Zeek quoted string treats
+    // specially escaped.
+    let name = name_for(&emission.probe, NameTarget::Zeek);
     let mut out = format!("signature \"Network Scope probe {name}\" {{\n");
     out.push_str(&format!("    ip-proto == {proto}\n"));
     if !ports.is_empty() {

@@ -75,8 +75,11 @@ pub struct Report {
 
 impl Report {
     /// True when the current rules agree with every stored scan in the window.
+    ///
+    /// A run that skipped scans examined nothing for them, so it cannot claim agreement: a scan
+    /// whose stored findings could not be read keeps the report from being quiet.
     pub fn is_quiet(&self) -> bool {
-        self.new.is_empty() && self.gone.is_empty()
+        self.new.is_empty() && self.gone.is_empty() && self.without_stored_findings == 0
     }
 }
 
@@ -126,7 +129,9 @@ pub fn run(db: &Path, since: i64, limit: usize) -> Result<Report, String> {
             Err(e) => return Err(format!("scan {scan_id}: {e}")),
         };
         report.hosts += snapshot.hosts.len();
-        let now = risk::analyze(&snapshot.hosts);
+        // The same analysis `store::save` runs, so the passive OT (and VEX) findings the scan
+        // stored are part of "now" too and cannot come back as "gone".
+        let now = risk::analyze_snapshot(&snapshot);
         let stored = match crate::research::stored_findings(db, scan_id) {
             Ok(f) => f,
             Err(_) => {
@@ -381,5 +386,101 @@ mod tests {
         assert!(report.scans.is_empty());
         assert!(report.is_quiet());
         assert!(report.notes.iter().any(|n| n.contains("no stored scan")));
+    }
+
+    /// `store::save` analyses the snapshot (passive OT control traffic and VEX included). The
+    /// backtest must use the same analysis, or the findings the scan stored come back as "gone".
+    #[test]
+    fn the_passive_ot_findings_a_scan_stored_are_not_reported_as_gone() {
+        let mut observation = std::collections::BTreeMap::new();
+        observation.insert(
+            "control_traffic".into(),
+            "Write Single Register".to_string(),
+        );
+        observation.insert("clients".into(), "10.0.0.9".to_string());
+        let observations = vec![crate::passive::Observation {
+            protocol: "Modbus/TCP server (observed)".into(),
+            mac: "00:11:22:33:44:55".into(),
+            ip: Some("10.0.0.5".parse().unwrap()),
+            fields: observation,
+        }];
+        let dir = db_path("passive");
+        let db = dir.0.clone();
+        let snapshot = Snapshot {
+            targets: "10.0.0.0/24".into(),
+            complete: true,
+            settings: crate::scan::Settings::default(),
+            hosts: vec![host("10.0.0.5", 443, "https")],
+            observations,
+            notes: Default::default(),
+            sent: vec![],
+        };
+        // `store::save` writes the findings of `risk::analyze_snapshot`.
+        crate::store::save(&db, &snapshot).unwrap();
+        let stored = crate::research::stored_findings(&db, 1).unwrap();
+        assert!(
+            stored.iter().any(|f| f.rule_id == "ot-control-traffic"),
+            "the scan stored the passive finding: {stored:?}"
+        );
+        let report = run(&db, 0, 100).unwrap();
+        assert!(
+            !report
+                .gone
+                .iter()
+                .any(|d| d.rule_id == "ot-control-traffic"),
+            "a stored passive OT finding was reported as gone: {:?}",
+            report.gone
+        );
+        assert!(
+            report.new.iter().all(|d| d.rule_id != "ot-control-traffic"),
+            "the passive finding was reported as new: {:?}",
+            report.new
+        );
+        drop(dir);
+    }
+
+    /// A scan whose stored findings could not be read examined nothing: the report must not claim
+    /// that the rules agree with it.
+    #[test]
+    fn a_scan_without_stored_findings_keeps_the_report_from_being_quiet() {
+        let dir = db_path("skipped");
+        let db = dir.0.clone();
+        // A scan with no hosts raises no finding of its own, so only the skipped scan is left.
+        crate::store::save(
+            &db,
+            &Snapshot {
+                targets: "127.0.0.1".into(),
+                complete: true,
+                settings: crate::scan::Settings::default(),
+                hosts: vec![],
+                observations: vec![],
+                notes: Default::default(),
+                sent: vec![],
+            },
+        )
+        .unwrap();
+        // Drop the table the backtest reads: the scan is examined, its stored findings are not.
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch("DROP TABLE findings").unwrap();
+        drop(c);
+        let report = run(&db, 0, 100).unwrap();
+        assert_eq!(report.without_stored_findings, 1, "{report:?}");
+        assert!(
+            report.new.is_empty() && report.gone.is_empty(),
+            "{report:?}"
+        );
+        assert!(
+            !report.is_quiet(),
+            "a scan that could not be compared is not agreement"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("cannot be backtested")),
+            "{:?}",
+            report.notes
+        );
+        drop(dir);
     }
 }

@@ -44,6 +44,16 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
     if let Err(denial) = effective.allows(policy::Technique::OtContentRead) {
         return Err(denial.explain(policy::Technique::OtContentRead, effective.ceiling));
     }
+    // An OT content read is not sent through a SOCKS5 pivot: OT identification (and the rest of
+    // this plane) includes UDP protocols a SOCKS5 CONNECT cannot carry, and the scanner's own
+    // address would be the one on the wire. Refuse rather than silently connect directly.
+    if opts.get("route").is_some_and(|r| !r.trim().is_empty()) {
+        return Err(
+            "ot-read does not traverse a pivot (OT includes UDP protocols SOCKS5 cannot carry); \
+             drop --route for this command"
+                .into(),
+        );
+    }
     let (function, default_count) = match opts.get("read").map(String::as_str).unwrap_or("holding")
     {
         "holding" => (ModbusFunction::ReadHoldingRegisters, 8u16),
@@ -144,6 +154,30 @@ mod tests {
         }
         let e = run(&args(&["ot-read", "10.0.0.5", "--skip", "ot-content-read"])).unwrap_err();
         assert!(e.contains("--skip"), "{e}");
+    }
+
+    /// The policy is consulted before the socket is opened: a skipped content read makes no
+    /// connection at all, so nothing can reach a controller.
+    #[test]
+    fn a_skipped_content_read_is_refused_before_any_connection() {
+        // Port 502 needs a privilege on Unix; where it cannot be bound, the check is skipped.
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:502") else {
+            return;
+        };
+        listener.set_nonblocking(true).unwrap();
+        let err = run(&args(&[
+            "ot-read",
+            "127.0.0.1",
+            "--skip",
+            "ot-content-read",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--skip"), "{err}");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            listener.accept().is_err(),
+            "a connection was made although the policy refused the read"
+        );
     }
 
     #[test]

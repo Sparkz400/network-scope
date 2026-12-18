@@ -308,4 +308,54 @@ mod tests {
         assert!(run(&args(&["module", "nonsense"])).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn module_output_cannot_inject_a_report_line() {
+        let dir = std::env::temp_dir().join(format!("ns-mod-inject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"name":"probe","version":"0.1.0","abi":1}"#,
+        )
+        .unwrap();
+        // The emitted JSON carries the two characters `\n`; serde would turn them into a real
+        // newline, so the host has to escape them again before they reach a report line.
+        let line = r#"{"kind":"safe","detail":"x\nFAKE"}"#;
+        let wat_line = line.replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(
+            dir.join("module.wat"),
+            format!(
+                r#"
+                (module
+                  (import "ns" "emit" (func $emit (param i32 i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "{wat_line}")
+                  (func (export "run")
+                    (call $emit (i32.const 0) (i32.const {}))
+                  )
+                )
+                "#,
+                line.len()
+            ),
+        )
+        .unwrap();
+        let out = dir.join("run.txt");
+        run(&args(&[
+            "module",
+            "run",
+            dir.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("[safe] x\\nFAKE"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("FAKE")),
+            "the injection must not become its own line: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

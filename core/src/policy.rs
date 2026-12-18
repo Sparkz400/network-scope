@@ -482,6 +482,17 @@ impl Technique {
             Self::Notify => "notification to an operator-configured sink (webhook or syslog)",
         }
     }
+    /// True when the technique puts a credential (or a value derived from one) on the wire.
+    ///
+    /// The `--credentials`/`--no-credentials` dial is not decoration: a run that forbids
+    /// credentialed techniques must refuse these before the first packet, not trust every call
+    /// site to remember. [`Effective::allows`] enforces it.
+    pub const fn needs_credentials(self) -> bool {
+        matches!(
+            self,
+            Self::LdapBind | Self::SmbLogin | Self::KerberosAs | Self::Snmp
+        )
+    }
     /// The technique a transmitted packet of this kind belongs to. Several kinds share one
     /// technique (TLS, SSH and SMB all begin with a TCP connect), so the mapping is many-to-one.
     pub const fn of_packet(kind: crate::sendlog::PacketKind) -> Self {
@@ -638,6 +649,9 @@ impl Effective {
         if technique.hazard().rank() > self.ceiling.rank() {
             return Err(Denial::HazardCeiling);
         }
+        if technique.needs_credentials() && !self.credentials {
+            return Err(Denial::CredentialsRequired);
+        }
         Ok(())
     }
     /// Whether a technique the user named on the command line may run. An explicit command is
@@ -647,6 +661,9 @@ impl Effective {
     pub fn allows_explicit(&self, technique: Technique) -> Result<(), Denial> {
         if self.skip.contains(&technique) {
             return Err(Denial::Skipped);
+        }
+        if technique.needs_credentials() && !self.credentials {
+            return Err(Denial::CredentialsRequired);
         }
         Ok(())
     }
@@ -700,6 +717,11 @@ impl Effective {
         }
         if !on(Technique::UdpProbe) {
             s.udp = false;
+        }
+        // No ICMP: the scan falls back to TCP alone (which is exactly what `--tcp-only` means),
+        // rather than sending a ping the operator switched off.
+        if !on(Technique::IcmpEcho) {
+            s.tcp_only = true;
         }
         if !on(Technique::OtIdentify) {
             s.ot = false;

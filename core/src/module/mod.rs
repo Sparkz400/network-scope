@@ -23,10 +23,15 @@
 //! # What the host enforces
 //!
 //! - **fuel**: a count of instructions; an infinite loop stops with `OutOfFuel` instead of hanging.
-//! - **memory**: a store limiter caps linear memory and table growth.
+//! - **time**: every `ns.emit` checks a wall-clock budget and traps when it is exhausted. wasmi has
+//!   no interrupt, so a module that never calls `ns.emit` is bounded by its fuel alone; the fuel
+//!   ceiling is set low for exactly that reason.
+//! - **memory**: one linear memory per store (multi-memory is disabled), capped in bytes, with a
+//!   bounded number of tables and table elements.
 //! - **output**: a byte cap and a line cap on what `ns.emit` may accumulate.
 //! - **schema**: every emitted line must be `{"kind": "...", "detail": "..."}` with non-empty
-//!   strings; anything else is reported as unparsable rather than silently dropped.
+//!   strings; anything else is reported as unparsable rather than silently dropped. A line that is
+//!   not a valid pointer or not UTF-8 traps the module instead of disappearing.
 //!
 //! The output is [`DeviceText`]-free on purpose — it is machine data, and the report layer treats it
 //! as untrusted text.
@@ -36,16 +41,31 @@ use std::time::{Duration, Instant};
 /// The ABI version this host speaks.
 pub const ABI_VERSION: u32 = 1;
 
-/// The most fuel a manifest may ask for, whatever it says.
-pub const MAX_FUEL: u64 = 5_000_000_000;
+/// The most fuel a manifest may ask for, whatever it says. The host also enforces a wall-clock
+/// budget whenever the module calls `ns.emit`; fuel is the only bound for a module that never
+/// emits, so this cap is deliberately lower than the old five billion: roughly seconds of
+/// instructions rather than minutes.
+pub const MAX_FUEL: u64 = 1_000_000_000;
 /// The most memory a module may ask for.
 pub const MAX_MEMORY: usize = 64 << 20;
+/// The most memories one store may hold: the ABI gives a module exactly one linear memory.
+pub const MAX_MEMORIES: usize = 1;
+/// The most elements across the store's tables.
+pub const MAX_TABLE_ELEMENTS: usize = 1_000_000;
 /// The most lines a module may emit.
 pub const MAX_LINES: usize = 4_096;
 /// The most bytes of emitted output kept.
 pub const MAX_OUTPUT: usize = 1 << 20;
 /// The largest module file accepted.
 pub const MAX_MODULE_BYTES: usize = 16 << 20;
+/// How long a module's `ns.emit` calls are allowed to keep running. wasmi has no interrupt, so a
+/// wall-clock check is only possible at a host call: a module that loops without ever calling
+/// `ns.emit` is bounded by its fuel alone. This budget is what stops the common case — a module
+/// that keeps emitting while it spins — from holding the host for the full fuel budget.
+pub const RUN_BUDGET: Duration = Duration::from_secs(2);
+/// The longest `kind` or `detail` value kept after escaping. A module must not be able to grow a
+/// report line (or a terminal line) without bound.
+pub const MAX_FIELD: usize = 512;
 
 /// What a module declares about itself.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -219,7 +239,8 @@ impl Run {
                 self.unparsable.len()
             ));
             for line in &self.unparsable {
-                out.push_str(&format!("  {line}\n"));
+                // Module output is untrusted: unparsable lines are escaped and capped too.
+                out.push_str(&format!("  {}\n", clip(&crate::text::escape(line))));
             }
         }
         if let Some(error) = &self.error {
@@ -238,6 +259,8 @@ struct Host {
     bytes: usize,
     truncated: bool,
     limits: wasmi::StoreLimits,
+    started: Instant,
+    budget: Duration,
 }
 
 /// Runs `module` (binary WASM) against `manifest`.
@@ -258,24 +281,44 @@ pub fn run_binary(module: &[u8], manifest: &Manifest, ceiling: Hazard) -> Result
     config.consume_fuel(true);
     // A module may not run code in `start`: it gets called, or it does not run.
     config.allow_start_fn(false);
+    // The ABI gives a module one linear memory; the multi-memory proposal would let it allocate
+    // an unbounded number of them inside one store.
+    config.wasm_multi_memory(false);
     let engine = wasmi::Engine::new(&config);
     let parsed = wasmi::Module::new(&engine, module)
         .map_err(|e| format!("the module is not valid WebAssembly: {e}"))?;
-    run_parsed(&engine, &parsed, manifest, started)
+    run_parsed(&engine, &parsed, manifest, started, RUN_BUDGET)
 }
 
 /// Runs a module given as text (`.wat`), which is how the ABI's own tests are written.
 pub fn run_wat(text: &str, manifest: &Manifest, ceiling: Hazard) -> Result<Run, String> {
+    run_wat_budgeted(text, manifest, ceiling, RUN_BUDGET)
+}
+
+/// [`run_wat`] with an explicit wall-clock budget, so the deadline can be tested in milliseconds.
+fn run_wat_budgeted(
+    text: &str,
+    manifest: &Manifest,
+    ceiling: Hazard,
+    budget: Duration,
+) -> Result<Run, String> {
     manifest.validate()?;
     manifest.permitted_by(ceiling)?;
+    if text.len() > MAX_MODULE_BYTES {
+        return Err(format!(
+            "the module text is {} bytes, more than the {MAX_MODULE_BYTES} this host accepts",
+            text.len()
+        ));
+    }
     let started = Instant::now();
     let mut config = wasmi::Config::default();
     config.consume_fuel(true);
     config.allow_start_fn(false);
+    config.wasm_multi_memory(false);
     let engine = wasmi::Engine::new(&config);
     let parsed = wasmi::Module::new(&engine, text)
         .map_err(|e| format!("the module is not valid WebAssembly text: {e}"))?;
-    run_parsed(&engine, &parsed, manifest, started)
+    run_parsed(&engine, &parsed, manifest, started, budget)
 }
 
 fn run_parsed(
@@ -283,6 +326,7 @@ fn run_parsed(
     parsed: &wasmi::Module,
     manifest: &Manifest,
     started: Instant,
+    budget: Duration,
 ) -> Result<Run, String> {
     let fuel = manifest.limits.fuel.min(MAX_FUEL);
     let memory = manifest.limits.memory_bytes.clamp(1 << 16, MAX_MEMORY);
@@ -292,9 +336,13 @@ fn run_parsed(
         truncated: false,
         limits: wasmi::StoreLimitsBuilder::new()
             .memory_size(memory)
+            .memories(MAX_MEMORIES)
             .tables(8)
+            .table_elements(MAX_TABLE_ELEMENTS)
             .instances(4)
             .build(),
+        started,
+        budget,
     };
     let mut store = wasmi::Store::new(engine, host);
     store
@@ -306,9 +354,7 @@ fn run_parsed(
         .func_wrap(
             "ns",
             "emit",
-            |mut caller: wasmi::Caller<'_, Host>, ptr: i32, len: i32| {
-                emit(&mut caller, ptr, len);
-            },
+            |mut caller: wasmi::Caller<'_, Host>, ptr: i32, len: i32| emit(&mut caller, ptr, len),
         )
         .map_err(|e| format!("the host function could not be defined: {e}"))?;
     linker
@@ -357,48 +403,112 @@ fn run_parsed(
     Ok(run)
 }
 
+/// True when the wall-clock budget is exhausted. Split out so the rule can be unit-tested without
+/// waiting for a module to spin.
+fn deadline_exceeded(started: Instant, budget: Duration) -> bool {
+    started.elapsed() > budget
+}
+
 /// `ns.emit`: copies one line of UTF-8 out of the module's memory.
-fn emit(caller: &mut wasmi::Caller<'_, Host>, ptr: i32, len: i32) {
+///
+/// A bad pointer, a non-UTF-8 line or an over-budget clock is a trap, not a silent drop: the run
+/// records that the module failed, and none of its later output is accepted. The output caps
+/// (`MAX_OUTPUT`, `MAX_LINES`) are different: they stop collection but let the module finish, and
+/// `Run::truncated` says so.
+fn emit(caller: &mut wasmi::Caller<'_, Host>, ptr: i32, len: i32) -> Result<(), wasmi::Error> {
+    if deadline_exceeded(caller.data().started, caller.data().budget) {
+        return Err(wasmi::Error::new(
+            "ns.emit: the module exceeded its wall-clock budget and was stopped",
+        ));
+    }
     if len <= 0 {
-        return;
+        return Err(wasmi::Error::new(
+            "ns.emit: the line length must be positive",
+        ));
     }
     let len = len as usize;
-    if caller.data().bytes + len > MAX_OUTPUT || caller.data().lines.len() >= MAX_LINES {
+    if caller.data().bytes.saturating_add(len) > MAX_OUTPUT
+        || caller.data().lines.len() >= MAX_LINES
+    {
         caller.data_mut().truncated = true;
-        return;
+        return Ok(());
     }
     let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
-        return;
+        return Err(wasmi::Error::new(
+            "ns.emit: the module has no exported memory",
+        ));
     };
-    let start = ptr.max(0) as usize;
+    let Ok(start) = usize::try_from(ptr) else {
+        return Err(wasmi::Error::new(
+            "ns.emit: the pointer is outside the module's memory",
+        ));
+    };
     let data = memory.data(&*caller);
     let Some(bytes) = data.get(start..start.saturating_add(len)) else {
-        return;
+        return Err(wasmi::Error::new(
+            "ns.emit: the pointer and length are outside the module's memory",
+        ));
     };
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
+        return Err(wasmi::Error::new("ns.emit: the line is not valid UTF-8"));
     };
     let text = text.to_string();
     let state = caller.data_mut();
     state.bytes += text.len();
     state.lines.push(text);
+    Ok(())
 }
 
 /// Reads one emitted line as a finding.
 fn parse_finding(line: &str) -> Option<Finding> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let kind = value.get("kind")?.as_str()?.to_string();
-    let detail = value.get("detail")?.as_str()?.to_string();
+    // Module text is untrusted. A JSON `\n` in a detail becomes a real line break when serde
+    // unescapes it, so every field goes through `escape` (and the length cap) before it can reach
+    // a report line; otherwise a module writes the report.
+    let kind = sanitize(value.get("kind")?.as_str()?);
+    let detail = sanitize(value.get("detail")?.as_str()?);
     if kind.is_empty() || detail.is_empty() {
         return None;
     }
     Some(Finding { kind, detail })
 }
 
+/// Escapes one module-provided field and caps it.
+fn sanitize(raw: &str) -> String {
+    clip(&crate::text::escape(raw))
+}
+
+/// Caps already-escaped text at [`MAX_FIELD`] characters.
+fn clip(escaped: &str) -> String {
+    if escaped.chars().count() <= MAX_FIELD {
+        return escaped.to_string();
+    }
+    let mut out: String = escaped.chars().take(MAX_FIELD).collect();
+    out.push('…');
+    out
+}
+
 /// Compiles a module without running it: the check the CLI performs.
 pub fn compile_check(wasm: Option<&[u8]>, wat: Option<&str>) -> Result<(), String> {
+    if let Some(bytes) = wasm
+        && bytes.len() > MAX_MODULE_BYTES
+    {
+        return Err(format!(
+            "the module is {} bytes, more than the {MAX_MODULE_BYTES} this host accepts",
+            bytes.len()
+        ));
+    }
+    if let Some(text) = wat
+        && text.len() > MAX_MODULE_BYTES
+    {
+        return Err(format!(
+            "the module text is {} bytes, more than the {MAX_MODULE_BYTES} this host accepts",
+            text.len()
+        ));
+    }
     let mut config = wasmi::Config::default();
     config.consume_fuel(true);
+    config.wasm_multi_memory(false);
     let engine = wasmi::Engine::new(&config);
     let result: Result<(), String> = match (wasm, wat) {
         (Some(bytes), _) => wasmi::Module::new(&engine, bytes)
@@ -411,9 +521,6 @@ pub fn compile_check(wasm: Option<&[u8]>, wat: Option<&str>) -> Result<(), Strin
     };
     result.map_err(|e| format!("the module does not compile: {e}"))
 }
-
-/// How long a run is given outside the fuel budget, for the host's own bookkeeping.
-pub const RUN_BUDGET: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 mod tests {
@@ -577,5 +684,135 @@ mod tests {
         let run = run_wat(&asks, &manifest(&[]), Hazard::Observe).unwrap();
         assert!(run.error.is_none(), "{run:?}");
         assert_eq!(run.findings.len(), 1, "{run:?}");
+    }
+
+    #[test]
+    fn module_output_cannot_inject_a_report_line() {
+        // serde turns the JSON `\n` into a real newline; parsing must escape it again.
+        let finding = parse_finding(r#"{"kind":"safe","detail":"x\nFAKE"}"#).unwrap();
+        assert_eq!(finding.detail, "x\\nFAKE");
+        let run = Run {
+            findings: vec![finding],
+            unparsable: vec!["one\ntwo".into()],
+            ..Run::default()
+        };
+        let text = run.text();
+        assert!(text.contains("[safe] x\\nFAKE"), "{text}");
+        assert!(!text.contains("\nFAKE"), "{text}");
+        assert!(text.contains("one\\ntwo"), "{text}");
+        assert!(!text.contains("\ntwo"), "{text}");
+    }
+
+    #[test]
+    fn an_overlong_module_field_is_capped() {
+        let long = "a".repeat(MAX_FIELD * 2);
+        let finding = parse_finding(&format!(r#"{{"kind":"k","detail":"{long}"}}"#)).unwrap();
+        assert!(finding.detail.chars().count() <= MAX_FIELD + 1);
+        assert!(finding.detail.ends_with('…'));
+    }
+
+    #[test]
+    fn the_deadline_helper_sees_an_exhausted_budget() {
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(deadline_exceeded(past, Duration::from_millis(1)));
+        assert!(!deadline_exceeded(Instant::now(), Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_module_that_keeps_emitting_past_the_deadline_is_stopped() {
+        let line_json = r#"{"kind":"spam","detail":"x"}"#;
+        let line = line_json.replace('"', "\\\"");
+        let spinner = format!(
+            r#"
+            (module
+              (import "ns" "emit" (func $emit (param i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{line}")
+              (func (export "run")
+                (loop $forever
+                  (call $emit (i32.const 0) (i32.const {len}))
+                  (br $forever)
+                )
+              )
+            )
+            "#,
+            len = line_json.len()
+        );
+        let run = run_wat_budgeted(
+            &spinner,
+            &manifest(&[]),
+            Hazard::Observe,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(run.error.is_some(), "{run:?}");
+        assert!(
+            run.error.as_deref().unwrap().contains("wall-clock"),
+            "{run:?}"
+        );
+    }
+
+    #[test]
+    fn an_emit_outside_memory_traps_instead_of_being_dropped() {
+        let out_of_bounds = r#"
+            (module
+              (import "ns" "emit" (func $emit (param i32 i32)))
+              (memory (export "memory") 1)
+              (func (export "run")
+                (call $emit (i32.const 65530) (i32.const 100))
+              )
+            )
+        "#;
+        let run = run_wat(out_of_bounds, &manifest(&[]), Hazard::Observe).unwrap();
+        assert!(run.findings.is_empty(), "{run:?}");
+        assert!(run.error.is_some(), "{run:?}");
+        assert!(run.error.as_deref().unwrap().contains("outside"), "{run:?}");
+    }
+
+    #[test]
+    fn a_non_utf8_emit_traps_instead_of_being_dropped() {
+        let bad_bytes = r#"
+            (module
+              (import "ns" "emit" (func $emit (param i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "\ff\fe")
+              (func (export "run")
+                (call $emit (i32.const 0) (i32.const 2))
+              )
+            )
+        "#;
+        let run = run_wat(bad_bytes, &manifest(&[]), Hazard::Observe).unwrap();
+        assert!(run.findings.is_empty(), "{run:?}");
+        assert!(run.error.as_deref().unwrap().contains("UTF-8"), "{run:?}");
+    }
+
+    #[test]
+    fn a_text_module_over_the_size_cap_is_refused() {
+        let huge = " ".repeat(MAX_MODULE_BYTES + 1);
+        let err = run_wat(&huge, &manifest(&[]), Hazard::Observe).unwrap_err();
+        assert!(err.contains("module text"), "{err}");
+    }
+
+    #[test]
+    fn a_second_memory_is_refused_by_the_sandbox() {
+        let two_memories = r#"
+            (module
+              (memory 1)
+              (memory 1)
+              (func (export "run"))
+            )
+        "#;
+        let err = run_wat(two_memories, &manifest(&[]), Hazard::Observe).unwrap_err();
+        assert!(err.contains("not valid WebAssembly text"), "{err}");
+    }
+
+    #[test]
+    fn a_table_larger_than_the_element_cap_is_refused() {
+        let huge_table = format!(
+            r#"(module (table {} funcref) (func (export "run")))"#,
+            MAX_TABLE_ELEMENTS + 1
+        );
+        let run = run_wat(&huge_table, &manifest(&[]), Hazard::Observe).unwrap();
+        assert!(run.error.is_some(), "{run:?}");
     }
 }

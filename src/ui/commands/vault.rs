@@ -7,6 +7,7 @@
 //! SNMP community follows).
 use crate::ui::{Ctx, ExitCode, output};
 use crate::vault::{self, SealOptions, Tier};
+use std::io::Write;
 use std::path::Path;
 
 pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
@@ -107,13 +108,54 @@ fn open(ctx: &mut Ctx) -> Result<(), String> {
         .ok_or("vault open needs --output DIR")?;
     let phrase = passphrase(ctx)?;
     let opened = vault::open(path, &phrase)?;
-    std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
+    // The container's own validation rejects unsafe names; this is the second layer. The directory
+    // is created 0700 on Unix and then canonicalised, and every write is checked against the
+    // resolved directory, so a symlinked output path or a symlinked subdirectory cannot redirect
+    // an extraction outside it.
+    vault::private_dir_all(Path::new(out)).map_err(|e| format!("{out}: {e}"))?;
+    let base = std::fs::canonicalize(out).map_err(|e| format!("{out}: {e}"))?;
     for (name, bytes) in &opened.files {
-        let target = Path::new(out).join(name);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let target = base.join(name);
+        if !target.starts_with(&base) {
+            return Err(format!(
+                "the container's file name {name:?} resolves outside {out}; refusing to write it"
+            ));
         }
-        std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(&base);
+        vault::private_dir_all(parent)?;
+        let parent =
+            std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        if !parent.starts_with(&base) {
+            return Err(format!(
+                "the container's file name {name:?} resolves outside {out}; refusing to write it"
+            ));
+        }
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| format!("the container's file name {name:?} has no file component"))?;
+        let target = parent.join(file_name);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "{}: refusing to overwrite a file that already exists",
+                    target.display()
+                ));
+            }
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        };
+        vault::private_file(&target)?;
+        file.write_all(bytes)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("{}: {e}", target.display()))?;
     }
     let text = format!(
         "Opened engagement {} (tier {} - {})\n  {} file(s) listed, {} written to {}\n  created: {}",
@@ -598,5 +640,181 @@ mod tests {
         assert!(dir.join("notes.md").exists(), "a dry run keeps every file");
         assert!(!container.exists(), "a dry run writes no container");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_refuses_to_overwrite_an_existing_file() {
+        let _env = crate::ui::testutil::env_lock();
+        let d = dir("open-overwrite");
+        let input = d.join("hosts.txt");
+        std::fs::write(&input, "gw 10.0.0.1\n").unwrap();
+        let container = d.join("acme.nsv");
+        let out = d.join("opened");
+        // SAFETY: the test owns the variable under the process-wide env lock.
+        unsafe { std::env::set_var("NS_TEST_VAULT_OPEN_PASS", "correct horse") };
+        run(&args(&[
+            "vault",
+            "seal",
+            input.to_str().unwrap(),
+            "--output",
+            container.to_str().unwrap(),
+            "--engagement",
+            "acme-q4",
+            "--passphrase-env",
+            "NS_TEST_VAULT_OPEN_PASS",
+        ]))
+        .unwrap();
+        let open_args = [
+            "vault",
+            "open",
+            container.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--passphrase-env",
+            "NS_TEST_VAULT_OPEN_PASS",
+        ];
+        run(&args(&open_args)).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("hosts.txt")).unwrap(),
+            b"gw 10.0.0.1\n"
+        );
+        let err = run(&args(&open_args)).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(
+            std::fs::read(out.join("hosts.txt")).unwrap(),
+            b"gw 10.0.0.1\n",
+            "the first extraction is untouched"
+        );
+        unsafe { std::env::remove_var("NS_TEST_VAULT_OPEN_PASS") };
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_never_follows_a_symlink_at_the_target() {
+        let _env = crate::ui::testutil::env_lock();
+        let d = dir("open-symlink");
+        let input = d.join("hosts.txt");
+        std::fs::write(&input, "gw\n").unwrap();
+        let container = d.join("acme.nsv");
+        let out = d.join("opened");
+        let victim = d.join("victim.txt");
+        std::fs::write(&victim, "do not touch").unwrap();
+        // SAFETY: the test owns the variable under the process-wide env lock.
+        unsafe { std::env::set_var("NS_TEST_VAULT_SYMLINK_PASS", "correct horse") };
+        run(&args(&[
+            "vault",
+            "seal",
+            input.to_str().unwrap(),
+            "--output",
+            container.to_str().unwrap(),
+            "--engagement",
+            "acme-q4",
+            "--passphrase-env",
+            "NS_TEST_VAULT_SYMLINK_PASS",
+        ]))
+        .unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("hosts.txt")).unwrap();
+        let err = run(&args(&[
+            "vault",
+            "open",
+            container.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--passphrase-env",
+            "NS_TEST_VAULT_SYMLINK_PASS",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not touch");
+        unsafe { std::env::remove_var("NS_TEST_VAULT_SYMLINK_PASS") };
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_files_and_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::ui::testutil::env_lock();
+        let d = dir("open-permissions");
+        let input = d.join("hosts.txt");
+        std::fs::write(&input, "gw\n").unwrap();
+        let container = d.join("acme.nsv");
+        let out = d.join("opened");
+        // SAFETY: the test owns the variable under the process-wide env lock.
+        unsafe { std::env::set_var("NS_TEST_VAULT_PERM_PASS", "correct horse") };
+        run(&args(&[
+            "vault",
+            "seal",
+            input.to_str().unwrap(),
+            "--output",
+            container.to_str().unwrap(),
+            "--engagement",
+            "acme-q4",
+            "--passphrase-env",
+            "NS_TEST_VAULT_PERM_PASS",
+        ]))
+        .unwrap();
+        run(&args(&[
+            "vault",
+            "open",
+            container.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--passphrase-env",
+            "NS_TEST_VAULT_PERM_PASS",
+        ]))
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(out.join("hosts.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        unsafe { std::env::remove_var("NS_TEST_VAULT_PERM_PASS") };
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sealing_two_files_with_the_same_basename_keeps_both() {
+        let _env = crate::ui::testutil::env_lock();
+        let d = dir("cli-duplicates");
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        let first = d.join("a/notes.txt");
+        let second = d.join("b/notes.txt");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+        let container = d.join("acme.nsv");
+        // SAFETY: the test owns the variable under the process-wide env lock.
+        unsafe { std::env::set_var("NS_TEST_VAULT_DUP_PASS", "correct horse") };
+        run(&args(&[
+            "vault",
+            "seal",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            "--output",
+            container.to_str().unwrap(),
+            "--engagement",
+            "acme-q4",
+            "--passphrase-env",
+            "NS_TEST_VAULT_DUP_PASS",
+        ]))
+        .unwrap();
+        let opened = crate::vault::open(&container, "correct horse").unwrap();
+        assert_eq!(opened.files.len(), 2);
+        let names: Vec<&str> = opened.files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["notes.txt", "notes-2.txt"], "{names:?}");
+        assert_eq!(opened.files[0].1, b"first");
+        assert_eq!(opened.files[1].1, b"second");
+        unsafe { std::env::remove_var("NS_TEST_VAULT_DUP_PASS") };
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
