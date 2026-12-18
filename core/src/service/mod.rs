@@ -10,7 +10,7 @@
 use crate::{core::Gate, sendlog::PacketKind, tls};
 use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     net::TcpStream,
     time::timeout,
 };
@@ -19,7 +19,7 @@ mod http;
 mod lint;
 mod probes;
 mod rdp;
-mod smb;
+pub(crate) mod smb;
 mod ssh;
 mod unknown;
 pub mod workbench;
@@ -116,13 +116,31 @@ impl Service {
 
 // ---- I/O helpers -------------------------------------------------------------------------
 
-async fn connect(ip: IpAddr, port: u16, limit: Duration, gate: &Gate) -> Option<TcpStream> {
+pub(crate) async fn connect(
+    ip: IpAddr,
+    port: u16,
+    limit: Duration,
+    gate: &Gate,
+) -> Option<TcpStream> {
     gate.wait_for(PacketKind::TcpConnect, "service identification")
         .await;
-    timeout(limit, TcpStream::connect((ip, port)))
-        .await
-        .ok()?
-        .ok()
+    match gate.route() {
+        // A pivot is a traversal, so it needs the Traverse authority, minted here from the run's
+        // lease. A run without `--route` never reaches this branch and keeps the direct path.
+        None => timeout(limit, TcpStream::connect((ip, port)))
+            .await
+            .ok()?
+            .ok(),
+        Some(route) => {
+            let permit = gate
+                .authorize::<crate::authority::Traverse>(crate::policy::Technique::SocksPivot)
+                .ok()?;
+            let target = format!("{ip}:{port}");
+            crate::transport::dial(route, &target, limit, &permit)
+                .await
+                .ok()
+        }
+    }
 }
 
 /// How long a reply may keep arriving after the first wait: a device that trickles a byte
@@ -170,7 +188,15 @@ async fn negotiate_once(
     gate.note(sent.0, sent.1);
     let peer = std::net::SocketAddr::new(ip, port);
     gate.log().capture(peer, false, true, request, sent.1);
-    if s.write_all(request).await.is_err() {
+    let Ok(permit) =
+        gate.authorize::<crate::authority::Observe>(crate::policy::Technique::of_packet(sent.0))
+    else {
+        return vec![];
+    };
+    if crate::wire::write_all(&mut s, request, &permit)
+        .await
+        .is_err()
+    {
         return vec![];
     }
     let reply = read_some(&mut s, limit, 4096).await;
@@ -216,6 +242,7 @@ async fn detect_passive(
     db: &ProbeDb,
     gate: &Gate,
     policy: SendPolicy,
+    protocols: &[String],
 ) -> Option<Outcome> {
     let mut s = connect(ip, port, limit, gate).await?;
     let null = db.null_probe();
@@ -227,9 +254,18 @@ async fn detect_passive(
     }
     match null.and_then(|p| ProbeDb::identify(p, &banner)) {
         Some(svc) => {
-            if svc.name == "ssh" && policy == SendPolicy::SshOrSilent {
+            if svc.name == "ssh"
+                && policy == SendPolicy::SshOrSilent
+                && protocol_selected(protocols, "ssh")
+            {
                 gate.note(PacketKind::SshBanner, "SSH identification and KEXINIT");
-                out.fields.extend(ssh_fields(&mut s, &banner, limit).await);
+                let Ok(permit) =
+                    gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Ssh)
+                else {
+                    return Some(out);
+                };
+                out.fields
+                    .extend(ssh_fields(&mut s, &banner, limit, &permit).await);
             }
             out.service = Some(svc);
         }
@@ -284,6 +320,7 @@ async fn tls_service(
     db: &ProbeDb,
     gate: &Gate,
     rounds: usize,
+    protocols: &[String],
 ) -> Option<Outcome> {
     let tcp = connect(ip, port, limit, gate).await?;
     gate.note(PacketKind::TlsClientHello, "TLS handshake");
@@ -324,15 +361,22 @@ async fn tls_service(
         http_outcome(h, true, &mut out);
     } else if let Some(h) = {
         gate.note(PacketKind::HttpRequest, "GET /");
-        http_get(
-            &mut stream,
-            ip,
-            port,
-            limit,
-            gate.log(),
-            "HTTP GET / (inside TLS, decrypted)",
-        )
-        .await
+        match gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Http) {
+            // Inside the TLS session the GET is still the HTTP detector: the filter can keep it out.
+            Ok(permit) if protocol_selected(protocols, "http") => {
+                http_get(
+                    &mut stream,
+                    ip,
+                    port,
+                    limit,
+                    gate.log(),
+                    "HTTP GET / (inside TLS, decrypted)",
+                    &permit,
+                )
+                .await
+            }
+            _ => None,
+        }
     } {
         http_outcome(h, true, &mut out);
     } else {
@@ -354,6 +398,30 @@ async fn tls_service(
     Some(out)
 }
 
+/// True when `protocols` (the `--protocols` filter) allows `name`. An empty filter allows
+/// everything; a name is matched case-insensitively as a whole or as a prefix up to `-`/`_`/`.`,
+/// so `http` selects `http-get` and `tls` selects `tls`.
+pub fn protocol_selected(protocols: &[String], name: &str) -> bool {
+    if protocols.is_empty() {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    let stem = name
+        .split(['-', '_', '.', ' '])
+        .next()
+        .unwrap_or(name.as_str());
+    protocols.iter().any(|want| {
+        let want = want.trim().to_ascii_lowercase();
+        !want.is_empty() && (name == want || stem == want || name.starts_with(&want))
+    })
+}
+
+/// Whether the SMB negotiate may run for this port under the filter. The negotiate is only ever
+/// sent to 445, and only when the SMB detector is selected (`--protocols ssh` must not send it).
+fn smb_selected(port: u16, protocols: &[String]) -> bool {
+    port == 445 && protocol_selected(protocols, "smb")
+}
+
 /// Identifies the service on an open TCP port. Returns `None` when the port could not even be
 /// connected to a second time (it closed, or the host rate-limited us).
 pub async fn detect(
@@ -363,10 +431,22 @@ pub async fn detect(
     db: &ProbeDb,
     gate: &Gate,
     rounds: usize,
+    protocols: &[String],
 ) -> Option<Outcome> {
-    detect_with(ip, port, limit, db, gate, rounds, send_policy(port)).await
+    detect_with(
+        ip,
+        port,
+        limit,
+        db,
+        gate,
+        rounds,
+        send_policy(port),
+        protocols,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn detect_with(
     ip: IpAddr,
     port: u16,
@@ -375,19 +455,22 @@ async fn detect_with(
     gate: &Gate,
     rounds: usize,
     policy: SendPolicy,
+    protocols: &[String],
 ) -> Option<Outcome> {
     if policy != SendPolicy::Normal {
-        return detect_passive(ip, port, limit, db, gate, policy).await;
+        return detect_passive(ip, port, limit, db, gate, policy, protocols).await;
     }
+    // A reader that asks for specific protocols only does not pay for the TLS handshake either.
     if TLS_PORTS.contains(&port)
-        && let Some(out) = tls_service(ip, port, limit, db, gate, rounds).await
+        && protocol_selected(protocols, "tls")
+        && let Some(out) = tls_service(ip, port, limit, db, gate, rounds, protocols).await
     {
         return Some(out);
     }
     let candidates: Vec<&Probe> = db
         .probes
         .iter()
-        .filter(|p| p.ports.contains(&port))
+        .filter(|p| p.ports.contains(&port) && protocol_selected(protocols, &p.name))
         .collect();
     let null = db.null_probe();
     let hint = port_hint(port);
@@ -399,12 +482,18 @@ async fn detect_with(
         Some("http" | "msrpc" | "netbios-ssn" | "wsman" | "microsoft-ds")
     );
     if client_first
+        && protocol_selected(protocols, "http")
         && candidates.is_empty()
         && port != 445
         && let Some(mut s) = connect(ip, port, limit, gate).await
         && let Some(h) = {
             gate.note(PacketKind::HttpRequest, "GET /");
-            http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /").await
+            {
+                let permit = gate
+                    .authorize::<crate::authority::Observe>(crate::policy::Technique::Http)
+                    .ok()?;
+                http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /", &permit).await
+            }
         }
     {
         http_outcome(h, false, &mut out);
@@ -425,10 +514,15 @@ async fn detect_with(
                 http_outcome(h, false, &mut out);
                 return Some(out);
             }
-            if svc.name == "ssh" {
+            if svc.name == "ssh" && protocol_selected(protocols, "ssh") {
                 gate.note(PacketKind::SshBanner, "SSH identification and KEXINIT");
+                let Ok(permit) =
+                    gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Ssh)
+                else {
+                    return Some(out);
+                };
                 out.fields
-                    .extend(ssh_fields(&mut first, &banner, limit).await);
+                    .extend(ssh_fields(&mut first, &banner, limit, &permit).await);
             }
             out.service = Some(svc);
             return Some(out);
@@ -450,7 +544,15 @@ async fn detect_with(
         let peer = std::net::SocketAddr::new(ip, port);
         gate.log()
             .capture(peer, false, true, &probe.payload, &probe.name);
-        if stream.write_all(&probe.payload).await.is_err() {
+        let Ok(permit) =
+            gate.authorize::<crate::authority::Observe>(crate::policy::Technique::ServiceProbe)
+        else {
+            continue;
+        };
+        if crate::wire::write_all(&mut stream, &probe.payload, &permit)
+            .await
+            .is_err()
+        {
             continue;
         }
         let reply = read_some(&mut stream, probe.wait, 4096).await;
@@ -458,6 +560,7 @@ async fn detect_with(
         if let Some(mut svc) = ProbeDb::identify(probe, &reply) {
             drop(stream);
             if probe.name == "rdp"
+                && protocol_selected(protocols, "rdp")
                 && svc.info.starts_with("NLA")
                 && let Some(extra) = rdp_nla_check(ip, port, limit, gate).await
             {
@@ -467,24 +570,31 @@ async fn detect_with(
             return Some(out);
         }
     }
-    if port == 445
+    if smb_selected(port, protocols)
         && let Some(smb) = smb_negotiate(ip, port, limit, gate).await
     {
         out.service = smb.service;
         out.fields.extend(smb.fields);
         return Some(out);
     }
-    if let Some(mut s) = connect(ip, port, limit, gate).await
+    if protocol_selected(protocols, "http")
+        && let Some(mut s) = connect(ip, port, limit, gate).await
         && let Some(h) = {
             gate.note(PacketKind::HttpRequest, "GET /");
-            http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /").await
+            {
+                let permit = gate
+                    .authorize::<crate::authority::Observe>(crate::policy::Technique::Http)
+                    .ok()?;
+                http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /", &permit).await
+            }
         }
     {
         http_outcome(h, false, &mut out);
         return Some(out);
     }
     if !TLS_PORTS.contains(&port)
-        && let Some(tls_out) = tls_service(ip, port, limit, db, gate, rounds).await
+        && protocol_selected(protocols, "tls")
+        && let Some(tls_out) = tls_service(ip, port, limit, db, gate, rounds, protocols).await
     {
         return Some(tls_out);
     }
@@ -497,15 +607,29 @@ async fn detect_with(
 /// TLS port, or a silent one): such a port is identified in full every time. Sends nothing beyond
 /// what service identification sends to the same port (the connection and, for web servers,
 /// `GET /`), and nothing at all to printer ports.
-pub async fn fingerprint(ip: IpAddr, port: u16, limit: Duration, gate: &Gate) -> Option<String> {
+pub async fn fingerprint(
+    ip: IpAddr,
+    port: u16,
+    limit: Duration,
+    gate: &Gate,
+    protocols: &[String],
+) -> Option<String> {
     let mut s = connect(ip, port, limit, gate).await?;
     let banner = read_some(&mut s, Duration::from_millis(300), 4096).await;
     if !banner.is_empty() {
         return Some(format!("banner:{}", crate::incremental::hash(&banner)));
     }
-    if send_policy(port) == SendPolicy::Normal && !TLS_PORTS.contains(&port) {
+    if send_policy(port) == SendPolicy::Normal
+        && !TLS_PORTS.contains(&port)
+        && protocol_selected(protocols, "http")
+    {
         gate.note(PacketKind::HttpRequest, "GET /");
-        let h = http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /").await?;
+        let h = {
+            let permit = gate
+                .authorize::<crate::authority::Observe>(crate::policy::Technique::Http)
+                .ok()?;
+            http_get(&mut s, ip, port, limit, gate.log(), "HTTP GET /", &permit).await
+        }?;
         let text = format!("{}|{}|{}|{}", h.status, h.server, h.powered_by, h.title);
         return Some(format!(
             "http:{}",
@@ -553,7 +677,125 @@ pub fn identity_entries(port: u16, out: &Outcome) -> Fields {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// A minimal SOCKS5 proxy that relays to whatever the client asked for.
+    async fn socks_proxy() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    if client.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; usize::from(head[1])];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut hdr = [0u8; 4];
+                    if client.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let host = match hdr[3] {
+                        0x01 => {
+                            let mut octets = [0u8; 4];
+                            if client.read_exact(&mut octets).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv4Addr::from(octets).to_string()
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if client.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut name = vec![0u8; usize::from(len[0])];
+                            if client.read_exact(&mut name).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&name).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut port = [0u8; 2];
+                    if client.read_exact(&mut port).await.is_err() {
+                        return;
+                    }
+                    let target = format!("{host}:{}", u16::from_be_bytes(port));
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        let _ = client
+                            .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    };
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_routed_connection_traverses_the_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(b"SSH-2.0-test\r\n").await;
+            }
+        });
+        let proxy = socks_proxy().await;
+        let route = std::sync::Arc::new(
+            crate::transport::Route::parse(&format!("socks5://{proxy}")).unwrap(),
+        );
+        // A lease that covers the traversal: an explicit pivot, the way a `--route` run builds one.
+        let policy = crate::policy::Policy {
+            max_hazard: Some(crate::policy::Hazard::Traverse),
+            ..Default::default()
+        };
+        let gate = crate::core::Gate::unlimited()
+            .with_lease(crate::authority::Lease::unbounded(&policy.resolve()))
+            .with_route(route);
+        let stream = connect(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            echo_port,
+            Duration::from_secs(5),
+            &gate,
+        )
+        .await;
+        assert!(stream.is_some(), "the connection should traverse the proxy");
+    }
+
+    #[tokio::test]
+    async fn a_routed_connection_without_the_traverse_authority_never_dials() {
+        let proxy = socks_proxy().await;
+        let route = std::sync::Arc::new(
+            crate::transport::Route::parse(&format!("socks5://{proxy}")).unwrap(),
+        );
+        // The default lease (elicit ceiling) does not cover a traversal: the connection is refused
+        // before a single packet leaves (P1).
+        let gate = crate::core::Gate::unlimited().with_route(route);
+        let stream = connect(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            9,
+            Duration::from_secs(1),
+            &gate,
+        )
+        .await;
+        assert!(stream.is_none(), "no permit means no connection");
+    }
 
     pub(super) async fn serve<F>(handler: F) -> u16
     where
@@ -583,6 +825,7 @@ mod tests {
             &ProbeDb::builtin(),
             &Gate::unlimited(),
             4,
+            &[],
         )
         .await
         .unwrap()
@@ -690,6 +933,7 @@ mod tests {
             &ProbeDb::builtin(),
             &Gate::unlimited(),
             2,
+            &[],
         )
         .await;
         assert!(out.is_none());
@@ -744,6 +988,7 @@ mod tests {
             &Gate::unlimited(),
             4,
             policy,
+            &[],
         )
         .await
         .unwrap()
@@ -854,6 +1099,7 @@ mod tests {
             &ProbeDb::builtin(),
             &Gate::unlimited(),
             4,
+            &[],
         )
         .await
         .unwrap();
@@ -861,5 +1107,166 @@ mod tests {
         assert!(out.fields.contains_key("tls.versions"));
         assert_eq!(full.load(SeqCst), 1, "exactly one full TLS handshake");
         assert_eq!(peak.load(SeqCst), 1, "connections overlapped");
+    }
+
+    #[test]
+    fn the_protocol_filter_matches_names_and_stems_and_allows_everything_when_empty() {
+        assert!(protocol_selected(&[], "http-get"));
+        assert!(protocol_selected(&["http".into()], "http-get"));
+        assert!(protocol_selected(&["http-get".into()], "http-get"));
+        assert!(protocol_selected(&["tls".into()], "tls"));
+        assert!(!protocol_selected(&["http".into()], "smb"));
+        assert!(!protocol_selected(&["tls".into()], "https-probe"));
+        assert!(protocol_selected(&["HTTPS".into()], "https-probe"));
+        // An empty token in the list must not select everything by accident.
+        assert!(!protocol_selected(&[String::new()], "ssh"));
+    }
+
+    /// A probe database with only a null probe that waits 120 ms: the filter tests must not spend
+    /// the built-in banner wait on every silent listener.
+    fn quiet_db() -> ProbeDb {
+        ProbeDb {
+            probes: vec![Probe {
+                name: "banner".into(),
+                ports: vec![],
+                payload: vec![],
+                wait: Duration::from_millis(120),
+                rules: vec![],
+            }],
+            udp: vec![],
+        }
+    }
+
+    /// A silent listener on `wanted` that counts connections and records every byte it receives
+    /// (answering an HTTP request so a detector that sends one gets a reply). `None` when the port
+    /// is taken, so a test on 8008 or 8443 skips instead of failing on a busy host.
+    async fn counting_server(
+        wanted: u16,
+    ) -> Option<(
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    )> {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let listener = TcpListener::bind(("127.0.0.1", wanted)).await.ok()?;
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (task_connections, task_received) = (connections.clone(), received.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                task_connections.fetch_add(1, SeqCst);
+                let received = task_received.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                // The guard is dropped before the await below (a future that
+                                // holds it is not `Send`).
+                                let request = {
+                                    let mut all = received.lock().unwrap();
+                                    all.extend_from_slice(&buf[..n]);
+                                    all.clone()
+                                };
+                                if request.starts_with(b"GET ") {
+                                    let _ = s
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nServer: lab/1.0\r\nContent-Length: 0\r\n\r\n",
+                                        )
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Some((port, connections, received))
+    }
+
+    /// `--protocols ssh` on a silent port sends no HTTP request and no TLS hello: the fallbacks are
+    /// detector branches of their own and the filter reaches every one of them.
+    #[tokio::test]
+    async fn a_protocol_filter_stops_the_http_and_tls_fallbacks() {
+        // A port the client-first path answers (`port_hint` calls 8008 HTTP): with the filter on
+        // "ssh" even that first GET is not sent.
+        let Some((port, connections, received)) = counting_server(8008).await else {
+            return;
+        };
+        let out = detect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            Duration::from_secs(1),
+            &quiet_db(),
+            &Gate::unlimited(),
+            4,
+            &["ssh".into()],
+        )
+        .await;
+        assert!(out.is_some());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the banner wait may connect; the HTTP and TLS fallbacks are filtered out"
+        );
+        let sent = received.lock().unwrap().clone();
+        assert!(
+            sent.is_empty(),
+            "a --protocols ssh run sent {:?}",
+            String::from_utf8_lossy(&sent)
+        );
+    }
+
+    /// `--protocols http` on a TLS port sends the HTTP request and never a TLS ClientHello.
+    #[tokio::test]
+    async fn the_http_filter_sends_http_and_no_tls_hello_on_a_tls_port() {
+        // 8443 is in the TLS port table, so without the filter the handshake would go first.
+        let Some((port, _connections, received)) = counting_server(8443).await else {
+            return;
+        };
+        let out = detect(
+            "127.0.0.1".parse().unwrap(),
+            port,
+            Duration::from_secs(2),
+            &quiet_db(),
+            &Gate::unlimited(),
+            4,
+            &["http".into()],
+        )
+        .await;
+        assert_eq!(out.unwrap().service.unwrap().name, "http");
+        let received = received.lock().unwrap().clone();
+        assert!(
+            received.starts_with(b"GET / HTTP/1.1\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_ne!(
+            received.first().copied(),
+            Some(0x16),
+            "a TLS ClientHello was sent under --protocols http"
+        );
+    }
+
+    #[test]
+    fn the_smb_negotiate_needs_the_smb_detector_and_port_445() {
+        assert!(smb_selected(445, &[]));
+        assert!(smb_selected(445, &["smb".into()]));
+        assert!(smb_selected(445, &["http".into(), "smb".into()]));
+        assert!(!smb_selected(445, &["http".into()]));
+        assert!(!smb_selected(445, &["ssh".into()]));
+        // Another port is never negotiated on, whatever the filter says.
+        assert!(!smb_selected(139, &[]));
+        assert!(!smb_selected(139, &["smb".into()]));
     }
 }

@@ -3,7 +3,7 @@
 //! SSH key exchange: KEXINIT parsing, algorithm assessment and HASSH fields.
 use super::{Fields, read_some};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Kexinit {
@@ -139,6 +139,7 @@ pub(super) async fn ssh_fields<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     first: &[u8],
     limit: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Fields {
     let mut f = Fields::new();
     let mut data = first
@@ -146,7 +147,10 @@ pub(super) async fn ssh_fields<S: AsyncRead + AsyncWrite + Unpin>(
         .position(|b| *b == b'\n')
         .map(|n| first[n + 1..].to_vec())
         .unwrap_or_default();
-    if s.write_all(b"SSH-2.0-NetworkScope\r\n").await.is_err() {
+    if crate::wire::write_all(s, b"SSH-2.0-NetworkScope\r\n", permit)
+        .await
+        .is_err()
+    {
         return f;
     }
     // One bound for the whole key exchange packet, however slowly it arrives.
@@ -179,6 +183,7 @@ mod tests {
         tests::{run, serve},
     };
     use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
 
     fn kexinit_packet(lists: [&str; 10]) -> Vec<u8> {
         let mut payload = vec![20u8];
@@ -314,7 +319,16 @@ mod tests {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let read = ssh_fields(&mut s, b"SSH-2.0-x\r\n", Duration::from_millis(100));
+        let gate = crate::core::Gate::unlimited();
+        let permit = gate
+            .authorize::<crate::authority::Observe>(crate::policy::Technique::Ssh)
+            .unwrap();
+        let read = ssh_fields(
+            &mut s,
+            b"SSH-2.0-x\r\n",
+            Duration::from_millis(100),
+            &permit,
+        );
         let f = tokio::time::timeout(Duration::from_secs(3), read)
             .await
             .expect("the key exchange read ends at its deadline");

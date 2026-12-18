@@ -115,7 +115,11 @@ pub struct ArpEngine {
 
 impl ArpEngine {
     /// Opens the capture on the I/O thread (non-promiscuous, filter `arp`).
-    pub fn start(s: &Settings, gate: Arc<Gate>) -> Result<Arc<Self>, String> {
+    pub fn start(
+        s: &Settings,
+        gate: Arc<Gate>,
+        lease: crate::authority::Lease,
+    ) -> Result<Arc<Self>, String> {
         let source_ip: Ipv4Addr = s
             .source_ip
             .parse()
@@ -131,7 +135,7 @@ impl ArpEngine {
                 move || match Capture::open_with(&interface, false, Some(FILTER)) {
                     Ok(cap) => {
                         let _ = ready_tx.send(Ok(()));
-                        io_loop(cap, rx, (source_ip, source_mac), gate, timing);
+                        io_loop(cap, rx, (source_ip, source_mac), gate, timing, lease);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -174,7 +178,10 @@ fn io_loop<W: Wire>(
     source: (Ipv4Addr, [u8; 6]),
     gate: Arc<Gate>,
     timing: Timing,
+    lease: crate::authority::Lease,
 ) {
+    // One session for this sweep: each ARP request is an observation (PLAN.md W2).
+    let mut cx = crate::authority::Cx::new(&gate, lease);
     let mut pending: HashMap<Ipv4Addr, Pending> = HashMap::new();
     let mut queue: VecDeque<Ipv4Addr> = VecDeque::new();
     let mut outstanding = 0usize;
@@ -225,7 +232,12 @@ fn io_loop<W: Wire>(
             }
             queue.pop_front();
             busy = true;
-            if wire.send(&request(source, ip)).is_err() {
+            let Ok(permit) =
+                cx.authorize::<crate::authority::Observe>(crate::policy::Technique::ArpSweep)
+            else {
+                return;
+            };
+            if wire.send(&request(source, ip), &permit).is_err() {
                 // A send failure ends the sweep: every waiter falls back to the OS lookup.
                 return;
             }
@@ -350,7 +362,11 @@ mod tests {
         inbox: VecDeque<Vec<u8>>,
     }
     impl Wire for FakeWire {
-        fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        fn send(
+            &mut self,
+            frame: &[u8],
+            _permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+        ) -> Result<(), String> {
             assert_eq!(&frame[..6], &[0xff; 6], "requests are broadcast");
             let target = Ipv4Addr::new(frame[38], frame[39], frame[40], frame[41]);
             self.sent.lock().unwrap().push((Instant::now(), target));
@@ -375,7 +391,16 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new(gate);
-        std::thread::spawn(move || io_loop(wire, rx, (ME, MY_MAC), gate, timing));
+        std::thread::spawn(move || {
+            io_loop(
+                wire,
+                rx,
+                (ME, MY_MAC),
+                gate,
+                timing,
+                crate::authority::Lease::unbounded(&Settings::default().policy.resolve()),
+            )
+        });
         (tx, sent)
     }
     fn ask(tx: &Sender<Request>, ip: Ipv4Addr) -> oneshot::Receiver<Option<[u8; 6]>> {
@@ -509,7 +534,12 @@ mod tests {
                 interface: "no-such-interface-0".into(),
                 ..Settings::default()
             };
-            ArpEngine::start(&s, gate.clone()).map(|e| e.source())
+            ArpEngine::start(
+                &s,
+                gate.clone(),
+                crate::authority::Lease::unbounded(&s.policy.resolve()),
+            )
+            .map(|e| e.source())
         };
         assert_eq!(
             start("", "02:00:00:00:00:09").unwrap_err(),

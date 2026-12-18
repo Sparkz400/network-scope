@@ -1443,6 +1443,7 @@ mod win {
             ALL_NODES,
             index,
             u32::try_from(wait.as_millis()).unwrap_or(2000),
+            crate::authority::Allowed::explicit(crate::policy::Technique::Ipv6Discovery),
         )
     }
     #[cfg(not(windows))]

@@ -35,6 +35,7 @@ rhai = { version = "1", default-features = false, features = ["std", "sync", "no
 rustls-platform-verifier = "0.7"
 # Already in the dependency tree through rustls; used for the SNMPv3 HMAC and digests.
 ring = "0.17"
+wasmi = "2.0.6"
 
 # Unix only: getrlimit/setrlimit to keep the in-flight socket pool under the open-file limit
 # (core::socket_budget). Already in the dependency tree through socket2/ring.

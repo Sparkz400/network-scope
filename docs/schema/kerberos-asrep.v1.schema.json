@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:kerberos-asrep:v1",
+  "title": "Kerberos AS-REP roast report",
+  "description": "Output of kerberos asrep --format json: which principals the KDC answered without pre-authentication. No hash is captured unless --capture-hashes is given; when it is, captured_hashes counts the blobs sealed into the vault and the blobs themselves are never in this document (D6).",
+  "type": "object",
+  "required": [
+    "schema",
+    "kdc",
+    "realm",
+    "asked",
+    "roastable",
+    "with_preauth",
+    "unknown",
+    "inconclusive",
+    "captured_hashes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/kerberos-asrep/v1"
+    },
+    "kdc": {
+      "type": "string"
+    },
+    "realm": {
+      "type": "string"
+    },
+    "asked": {
+      "type": "integer"
+    },
+    "roastable": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Principals the KDC answered without pre-authentication"
+    },
+    "with_preauth": {
+      "type": "integer",
+      "description": "Accounts that exist and require pre-authentication"
+    },
+    "unknown": {
+      "type": "integer",
+      "description": "Principals the KDC does not know"
+    },
+    "inconclusive": {
+      "type": "integer",
+      "description": "Principals with no usable answer"
+    },
+    "captured_hashes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Blobs sealed into the vault; the AS-REP bytes are never in this document"
+    }
+  }
+}

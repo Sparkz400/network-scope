@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:host-telemetry:v1",
+  "title": "Host telemetry",
+  "description": "Output of host inventory --format json: read-only observations about the machine the scanner runs on, each with an attack and a defence reading. Every unread source appears in unknown.",
+  "type": "object",
+  "required": [
+    "schema",
+    "platform",
+    "items",
+    "unknown"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/host-telemetry/v1"
+    },
+    "platform": {
+      "type": "string",
+      "description": "std::env::consts::OS of the machine read"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "detail",
+          "source",
+          "attack",
+          "defence"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "listening-socket",
+              "account",
+              "autorun",
+              "scheduled-task",
+              "service"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "attack": {
+            "type": "string"
+          },
+          "defence": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "unknown": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Sources that could not be read, with the reason"
+    }
+  }
+}

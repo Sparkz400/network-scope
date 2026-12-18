@@ -73,6 +73,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
                     .ok_or("TCP traceroute needs --trace-port N (an open port)")?,
             )?;
             let settings = scan_settings(opts)?;
+            let effective = settings.policy.resolve();
             crate::trace::assemble(crate::syn::tcp_trace(
                 &settings,
                 v4()?,
@@ -80,6 +81,7 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
                 hops,
                 timeout,
                 &gate,
+                &crate::authority::Lease::unbounded(&effective),
             )?)
         }
     };

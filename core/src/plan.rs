@@ -11,10 +11,16 @@
 //! loopback scan with every feature on and checks that, so a sender added without a plan entry
 //! fails the build.
 //!
+//! The `--protocols` filter and the run's policy are part of "what is sent": every conditional
+//! section asks [`service::protocol_selected`] for its detector and
+//! [`Effective::allows`](crate::policy::Effective::allows) for its technique, so the dry run lists a
+//! section only when the run would really send it (and says why when it does not).
+//!
 //! This module only computes values. It opens no socket, loads no driver and sends nothing (a test
 //! checks the source for that).
 use crate::{
     ot::readonly,
+    policy::{Effective, Technique},
     scan::Settings,
     sendlog::PacketKind,
     service::{self, ProbeDb},
@@ -24,6 +30,36 @@ use serde::Serialize;
 use std::{collections::BTreeSet, net::IpAddr};
 
 // ---- the conditions the scan itself uses ---------------------------------------------------
+
+/// The `--protocols` names of the detectors that are not entries of the probe database. They are
+/// the technique ids the policy uses, so `--protocols ot` selects `ot-identify` and `--protocols
+/// ipv6` selects `ipv6-discovery` (see [`service::protocol_selected`]).
+pub const DETECTOR_OT: &str = "ot-identify";
+pub const DETECTOR_DNS: &str = "dns";
+pub const DETECTOR_JARM: &str = "jarm";
+pub const DETECTOR_FAVICON: &str = "favicon";
+pub const DETECTOR_SNMP: &str = "snmp";
+pub const DETECTOR_IPV6: &str = "ipv6-discovery";
+pub const DETECTOR_SCRIPT: &str = "script";
+
+/// Whether a conditional section may be planned: `--protocols` selects its detector **and** the
+/// policy allows its technique. Both are applied by the scan itself, so a section that is planned
+/// here is one the run would really send, and one that is not is not.
+fn planned(
+    effective: &Effective,
+    protocols: &[String],
+    detector: &str,
+    technique: Technique,
+) -> bool {
+    service::protocol_selected(protocols, detector) && effective.allows(technique).is_ok()
+}
+
+/// [`planned`] for a section whose condition the scan itself calls ([`ot_identification`],
+/// [`snmp_read`]): the filter and the policy are applied where the scan decides, so the plan and
+/// the run cannot drift apart.
+fn detector_on(s: &Settings, detector: &str, technique: Technique) -> bool {
+    planned(&s.policy.resolve(), &s.protocols, detector, technique)
+}
 
 /// A MAC lookup (the ARP sweep or the OS neighbour table) runs for the host.
 pub fn arp_lookup(s: &Settings) -> bool {
@@ -80,6 +116,15 @@ pub fn ipv6_discovery(s: &Settings) -> Option<HostPlan> {
         packets: vec![],
         notes: vec![],
     };
+    let effective = s.policy.resolve();
+    // `--protocols` filters service detectors, not the link-layer discovery; the policy is what
+    // switches this one off, and the run reads the same flag (`policy::apply_to`).
+    if effective.allows(Technique::Ipv6Discovery).is_err() {
+        plan.notes.push(
+            "--ipv6-discover: no echo request is sent (the policy refuses ipv6-discovery)".into(),
+        );
+        return Some(plan);
+    }
     plan.push(
         PacketKind::Ipv6Echo,
         crate::ipv6::DETAIL,
@@ -100,16 +145,24 @@ pub fn ipv6_discovery(s: &Settings) -> Option<HostPlan> {
 
 /// The SNMP read (`--snmp-community`, `--snmp-v3`) runs for hosts that answered something when
 /// credentials were given. Safe Mode allows it (every request is a read through the rate gate)
-/// with tighter limits.
+/// with tighter limits. `--protocols` has to select the `snmp` detector and the policy has to
+/// allow the technique, so the plan and the run agree.
 pub fn snmp_read(responding: bool, s: &Settings) -> bool {
-    crate::snmp::enabled(s) && responding
+    crate::snmp::enabled(s) && responding && detector_on(s, DETECTOR_SNMP, Technique::Snmp)
 }
 /// OT identification runs for hosts that answered something (a host with an open or closed TCP
 /// port is responding, so ICMP-silent devices with OT TCP ports qualify) and, when
 /// non-responders are scanned, for silent hosts too. A silent host has no open TCP port, so the
-/// only probe it gets is the single BACnet Who-Is.
+/// only probe it gets is the single BACnet Who-Is. `--protocols` has to select the
+/// `ot-identify` detector and the policy has to allow the technique.
 pub fn ot_identification(responding: bool, s: &Settings) -> bool {
-    s.ot && (responding || s.scan_nonresponders)
+    // A pivot is a SOCKS5 CONNECT chain: it cannot carry the UDP half of OT identification
+    // (BACnet Who-Is, FINS over UDP) or a raw DCP frame, and the engine declines the pass rather
+    // than sending the TCP half directly. The plan has to say the same thing.
+    s.route.trim().is_empty()
+        && s.ot
+        && (responding || s.scan_nonresponders)
+        && detector_on(s, DETECTOR_OT, Technique::OtIdentify)
 }
 
 // ---- the plan ------------------------------------------------------------------------------
@@ -211,6 +264,9 @@ pub fn host(
         packets: vec![],
         notes: vec![],
     };
+    // The policy the run resolved, and the detector filter: both decide what is really sent, so
+    // every conditional section below asks them before it lists a packet.
+    let effective = s.policy.resolve();
     let tcp = format!("tcp/{}", ports_text(ports));
     if s.early_stop && probes_ports(true, s) {
         plan.notes.push(
@@ -333,6 +389,14 @@ pub fn host(
         let eligible = service_ports(ports, s);
         let to = format!("each open port among tcp/{}", ports_text(&eligible));
         let open = "per open port";
+        // Which detectors the filter and the policy leave on. The banner wait (the connection
+        // below) happens either way; the payloads are per detector.
+        let http = planned(&effective, &s.protocols, "http", Technique::Http);
+        let tls = planned(&effective, &s.protocols, "tls", Technique::Tls);
+        let ssh = planned(&effective, &s.protocols, "ssh", Technique::Ssh);
+        let smb = planned(&effective, &s.protocols, "smb", Technique::Smb);
+        let rdp = planned(&effective, &s.protocols, "rdp", Technique::Rdp);
+        let probes = effective.allows(Technique::ServiceProbe).is_ok();
         plan.push(
             PacketKind::TcpConnect,
             "service identification",
@@ -341,6 +405,11 @@ pub fn host(
         );
         if let Some(db) = db {
             for p in &db.probes {
+                // `--protocols`: a filtered-out detector is not planned, so the dry run shows what
+                // the scan will actually send.
+                if !probes || !service::protocol_selected(&s.protocols, &p.name) {
+                    continue;
+                }
                 let covered: Vec<u16> = p
                     .ports
                     .iter()
@@ -356,7 +425,7 @@ pub fn host(
                     );
                 }
             }
-        } else {
+        } else if probes {
             plan.push(
                 PacketKind::ServiceProbe,
                 "probes.json payloads",
@@ -364,39 +433,47 @@ pub fn host(
                 "probes listing the port, until one identifies the service",
             );
         }
-        plan.push(
-            PacketKind::HttpRequest,
-            "GET /",
-            &to,
-            "HTTP ports and as a fallback",
-        );
-        plan.push(
-            PacketKind::TlsClientHello,
-            "TLS handshake",
-            &to,
-            "TLS ports and as a fallback",
-        );
-        plan.push(
-            PacketKind::TlsClientHello,
-            "TLS version and cipher enumeration",
-            &to,
-            "ports that completed a TLS handshake",
-        );
-        plan.push(
-            PacketKind::SshBanner,
-            "SSH identification and KEXINIT",
-            &to,
-            "ports whose banner is SSH",
-        );
-        if !s.safe {
+        if http {
             plan.push(
-                PacketKind::TlsClientHello,
-                "TLS 1.3 suite enumeration",
+                PacketKind::HttpRequest,
+                "GET /",
                 &to,
-                "ports that completed a TLS handshake; not in Safe Mode",
+                "HTTP ports and as a fallback",
             );
         }
-        if crate::jarm::enabled(s) {
+        if tls {
+            plan.push(
+                PacketKind::TlsClientHello,
+                "TLS handshake",
+                &to,
+                "TLS ports and as a fallback",
+            );
+            plan.push(
+                PacketKind::TlsClientHello,
+                "TLS version and cipher enumeration",
+                &to,
+                "ports that completed a TLS handshake",
+            );
+            if !s.safe {
+                plan.push(
+                    PacketKind::TlsClientHello,
+                    "TLS 1.3 suite enumeration",
+                    &to,
+                    "ports that completed a TLS handshake; not in Safe Mode",
+                );
+            }
+        }
+        if ssh {
+            plan.push(
+                PacketKind::SshBanner,
+                "SSH identification and KEXINIT",
+                &to,
+                "ports whose banner is SSH",
+            );
+        }
+        if crate::jarm::enabled(s)
+            && planned(&effective, &s.protocols, DETECTOR_JARM, Technique::Jarm)
+        {
             plan.push(
                 PacketKind::TlsClientHello,
                 crate::jarm::DETAIL,
@@ -405,11 +482,19 @@ pub fn host(
             );
         } else if s.jarm {
             plan.notes.push(
-                "JARM fingerprinting (--jarm) needs --services and leaving Safe Mode, so no JARM hellos are sent"
+                "JARM fingerprinting (--jarm) needs --services and leaving Safe Mode, and --protocols \
+                 jarm and a policy that allows jarm, so no JARM hellos are sent"
                     .into(),
             );
         }
-        if crate::favicon::enabled(s) {
+        if crate::favicon::enabled(s)
+            && planned(
+                &effective,
+                &s.protocols,
+                DETECTOR_FAVICON,
+                Technique::Favicon,
+            )
+        {
             plan.push(
                 PacketKind::HttpRequest,
                 crate::favicon::DETAIL,
@@ -418,11 +503,12 @@ pub fn host(
             );
         } else if s.favicon {
             plan.notes.push(
-                "Favicon fetch (--favicon) needs --services and leaving Safe Mode, so no favicon requests are sent"
+                "Favicon fetch (--favicon) needs --services and leaving Safe Mode, and --protocols \
+                 favicon and a policy that allows favicon, so no favicon requests are sent"
                     .into(),
             );
         }
-        if eligible.contains(&445) {
+        if smb && eligible.contains(&445) {
             plan.push(PacketKind::SmbNegotiate, "SMB2 negotiate", "tcp/445", open);
             plan.push(PacketKind::SmbNegotiate, "SMB1 negotiate", "tcp/445", open);
             if !s.safe {
@@ -434,7 +520,7 @@ pub fn host(
                 );
             }
         }
-        if eligible.contains(&3389) {
+        if rdp && eligible.contains(&3389) {
             plan.push(
                 PacketKind::RdpNegotiate,
                 "standard security negotiation",
@@ -489,108 +575,139 @@ pub fn host(
         ));
     }
     if let Some(config) = &saved_snmp {
-        let (requests, seconds) = if s.safe {
-            (
-                crate::snmp::SAFE_MAX_REQUESTS,
-                crate::snmp::SAFE_MAX_SECONDS,
-            )
+        if planned(&effective, &s.protocols, DETECTOR_SNMP, Technique::Snmp) {
+            let (requests, seconds) = if s.safe {
+                (
+                    crate::snmp::SAFE_MAX_REQUESTS,
+                    crate::snmp::SAFE_MAX_SECONDS,
+                )
+            } else {
+                (crate::snmp::MAX_REQUESTS, crate::snmp::MAX_SECONDS)
+            };
+            for label in config.catalog() {
+                plan.push(
+                    PacketKind::SnmpRequest,
+                    &label,
+                    format!("udp/{}", config.port),
+                    &format!(
+                        "only if the host answered; credentials were given ({}); at most {requests} requests and {seconds} s per host, read-only: sysDescr/sysName/sysObjectID/sysUpTime, ifTable and ifName, ipAddrTable and ipAddressTable, LLDP remote table",
+                        config.credentials_summary()
+                    ),
+                );
+            }
+            plan.notes.push(
+                "SNMP never sends a SetRequest, never tries other communities and never guesses credentials"
+                    .into(),
+            );
         } else {
-            (crate::snmp::MAX_REQUESTS, crate::snmp::MAX_SECONDS)
-        };
-        for label in config.catalog() {
-            plan.push(
-                PacketKind::SnmpRequest,
-                &label,
-                format!("udp/{}", config.port),
-                &format!(
-                    "only if the host answered; credentials were given ({}); at most {requests} requests and {seconds} s per host, read-only: sysDescr/sysName/sysObjectID/sysUpTime, ifTable and ifName, ipAddrTable and ipAddressTable, LLDP remote table",
-                    config.credentials_summary()
-                ),
+            plan.notes.push(
+                "SNMP credentials were given, but the policy refuses the snmp technique or \
+                 --protocols does not select snmp: no SNMP request is sent"
+                    .into(),
             );
         }
-        plan.notes.push(
-            "SNMP never sends a SetRequest, never tries other communities and never guesses credentials"
-                .into(),
-        );
     }
 
     // Read-only OT identification.
     if s.ot {
-        let when_silent = if s.scan_nonresponders {
-            "also for silent hosts"
-        } else {
-            "only if the host answered"
-        };
-        let catalog = readonly::catalog();
-        for (_, port) in crate::ot::TARGETS {
-            let tcp_port = catalog.iter().any(|e| e.port == port && e.tcp);
-            if tcp_port {
+        if !s.route.trim().is_empty() {
+            plan.notes.push(
+                "OT identification is not sent through a pivot (SOCKS5 cannot carry its UDP \
+                 protocols); drop --route or --ot"
+                    .into(),
+            );
+        }
+        if s.route.trim().is_empty()
+            && planned(&effective, &s.protocols, DETECTOR_OT, Technique::OtIdentify)
+        {
+            let when_silent = if s.scan_nonresponders {
+                "also for silent hosts"
+            } else {
+                "only if the host answered"
+            };
+            // Only the requests identification really sends: the four Modbus address reads are
+            // part of the allow-list but belong to the explicit `ot-read` command
+            // ([`ot_modbus_read`]), so `--ot` must not advertise them.
+            let catalog: Vec<readonly::CatalogEntry> = readonly::catalog()
+                .into_iter()
+                .filter(|e| e.identify)
+                .collect();
+            for (_, port) in crate::ot::TARGETS {
+                let tcp_port = catalog.iter().any(|e| e.port == port && e.tcp);
+                if tcp_port {
+                    plan.push(
+                        PacketKind::TcpConnect,
+                        "OT identification",
+                        format!("tcp/{port}"),
+                        &if port == 1883 {
+                            format!("only if tcp/{port} was found open and --services is off (with --services the MQTT service probe sends the same CONNECT)")
+                        } else {
+                            format!("only if tcp/{port} was found open")
+                        },
+                    );
+                }
+                for e in catalog.iter().filter(|e| e.port == port) {
+                    let when = if e.tcp {
+                        format!("only if tcp/{port} was found open")
+                    } else if port == 47808 {
+                        when_silent.to_string()
+                    } else {
+                        // FINS and KNX: never to a host that answered nothing
+                        "only if the host answered".to_string()
+                    };
+                    plan.push(
+                        PacketKind::OtRequest,
+                        &e.info.label(),
+                        format!("{}/{port}", if e.tcp { "tcp" } else { "udp" }),
+                        &when,
+                    );
+                }
+            }
+            // The requests that need a second option: only to the port or address the user named.
+            for e in catalog.iter().filter(|e| e.optin != readonly::Optin::No) {
+                let (port, why) = match e.optin {
+                    readonly::Optin::MelsecPort if s.melsec_port != 0 => (
+                        s.melsec_port,
+                        format!(
+                            "only with --melsec-port, only if tcp/{} was found open (the port is never guessed)",
+                            s.melsec_port
+                        ),
+                    ),
+                    readonly::Optin::Dnp3Address if s.dnp3_address.is_some() => (
+                        e.port,
+                        format!(
+                            "only with --dnp3-address {} (master {}), only if tcp/{} was found open; never a broadcast",
+                            s.dnp3_address.unwrap_or_default(),
+                            s.dnp3_master,
+                            e.port
+                        ),
+                    ),
+                    _ => continue,
+                };
                 plan.push(
                     PacketKind::TcpConnect,
                     "OT identification",
                     format!("tcp/{port}"),
-                    &if port == 1883 {
-                        format!("only if tcp/{port} was found open and --services is off (with --services the MQTT service probe sends the same CONNECT)")
-                    } else {
-                        format!("only if tcp/{port} was found open")
-                    },
+                    &why,
                 );
-            }
-            for e in catalog.iter().filter(|e| e.port == port) {
-                let when = if e.tcp {
-                    format!("only if tcp/{port} was found open")
-                } else if port == 47808 {
-                    when_silent.to_string()
-                } else {
-                    // FINS and KNX: never to a host that answered nothing
-                    "only if the host answered".to_string()
-                };
                 plan.push(
                     PacketKind::OtRequest,
                     &e.info.label(),
-                    format!("{}/{port}", if e.tcp { "tcp" } else { "udp" }),
-                    &when,
+                    format!("tcp/{port}"),
+                    &why,
                 );
             }
-        }
-        // The requests that need a second option: only to the port or address the user named.
-        for e in catalog.iter().filter(|e| e.optin != readonly::Optin::No) {
-            let (port, why) = match e.optin {
-                readonly::Optin::MelsecPort if s.melsec_port != 0 => (
-                    s.melsec_port,
-                    format!(
-                        "only with --melsec-port, only if tcp/{} was found open (the port is never guessed)",
-                        s.melsec_port
-                    ),
-                ),
-                readonly::Optin::Dnp3Address if s.dnp3_address.is_some() => (
-                    e.port,
-                    format!(
-                        "only with --dnp3-address {} (master {}), only if tcp/{} was found open; never a broadcast",
-                        s.dnp3_address.unwrap_or_default(),
-                        s.dnp3_master,
-                        e.port
-                    ),
-                ),
-                _ => continue,
-            };
-            plan.push(
-                PacketKind::TcpConnect,
-                "OT identification",
-                format!("tcp/{port}"),
-                &why,
+            plan.notes.push(
+                "OT identification is read-only: no write, control, program or authentication request exists in the code"
+                    .into(),
             );
-            plan.push(
-                PacketKind::OtRequest,
-                &e.info.label(),
-                format!("tcp/{port}"),
-                &why,
+        } else {
+            plan.notes.push(
+                "--ot: no industrial identification is sent (the policy refuses ot-identify or \
+                 --protocols does not select it)"
+                    .into(),
             );
         }
-        plan.notes.push(
-            "OT identification is read-only: no write, control, program or authentication request exists in the code"
-                .into(),
-        );
     }
 
     // Traceroute.
@@ -645,13 +762,37 @@ pub fn host(
         }
     }
 
-    if s.dns {
+    if s.dns && planned(&effective, &s.protocols, DETECTOR_DNS, Technique::Dns) {
         plan.push(
             PacketKind::DnsLookup,
             "reverse lookup via the system resolver",
             "the system resolver, not the host",
             "hosts that answered",
         );
+    } else if s.dns {
+        plan.notes.push(
+            "--dns: no reverse lookup is sent (the policy refuses dns or --protocols does not \
+             select it)"
+                .into(),
+        );
+    }
+    // Rhai scripts run inside the process against the collected host data: they send nothing, but
+    // the policy still decides whether they run, so the dry run says which.
+    if !s.scripts.is_empty() {
+        if effective.allows(Technique::Script).is_ok()
+            && service::protocol_selected(&s.protocols, DETECTOR_SCRIPT)
+        {
+            plan.notes.push(
+                "the Rhai scripts run inside the process against the collected host data and send nothing"
+                    .into(),
+            );
+        } else {
+            plan.notes.push(
+                "--script: the scripts do not run (the policy refuses script or --protocols does \
+                 not select it)"
+                    .into(),
+            );
+        }
     }
     plan
 }
@@ -800,6 +941,30 @@ pub fn wol(destination: std::net::Ipv4Addr) -> HostPlan {
     plan
 }
 
+/// The plan of `ot-read` (nothing is sent by planning it): one read-only Modbus/TCP request for a
+/// bounded register or coil window.
+pub fn ot_modbus_read(
+    ip: std::net::IpAddr,
+    request: crate::ot::readonly::ModbusRequest,
+) -> HostPlan {
+    use crate::ot::readonly::ReadOnlyRequest;
+    let label = request.info().label();
+    let mut plan = HostPlan {
+        packets: vec![],
+        notes: vec![
+            "read-only: the request type has no write, control or program form".into(),
+            "one connection, one request, closed after the reply".into(),
+        ],
+    };
+    plan.push(
+        PacketKind::OtRequest,
+        &label,
+        format!("{ip}:502"),
+        "once, on explicit request",
+    );
+    plan
+}
+
 /// What `monitor` adds to each cycle's scan plan.
 pub fn monitor_extras(dhcp_discover: bool, interface_listening: bool) -> HostPlan {
     let mut plan = HostPlan {
@@ -922,7 +1087,7 @@ mod tests {
         // without it
         let catalog: BTreeSet<String> = readonly::catalog()
             .into_iter()
-            .filter(|e| e.optin == readonly::Optin::No)
+            .filter(|e| e.optin == readonly::Optin::No && e.identify)
             .map(|e| e.info.label())
             .collect();
         assert_eq!(
@@ -939,6 +1104,7 @@ mod tests {
         let p = host(ip("10.0.0.5"), &[15007, 20000], &[], &with, None);
         let all: BTreeSet<String> = readonly::catalog()
             .into_iter()
+            .filter(|e| e.identify)
             .map(|e| e.info.label())
             .collect();
         let planned: BTreeSet<String> = p
@@ -977,7 +1143,7 @@ mod tests {
         let ports: BTreeSet<u16> = crate::ot::TARGETS.iter().map(|t| t.1).collect();
         let catalog_ports: BTreeSet<u16> = readonly::catalog()
             .iter()
-            .filter(|e| e.optin == readonly::Optin::No)
+            .filter(|e| e.optin == readonly::Optin::No && e.identify)
             .map(|e| e.port)
             .collect();
         assert_eq!(ports, catalog_ports);
@@ -1026,6 +1192,216 @@ mod tests {
             text.contains("dns/53") && text.contains("snmp/161"),
             "{text}"
         );
+    }
+
+    /// The OT plan advertises only what `ot::identify` sends: the four Modbus address reads belong
+    /// to the explicit `ot-read` command (`plan::ot_modbus_read`), never to a scan.
+    #[test]
+    fn the_ot_plan_lists_only_what_identification_sends() {
+        let s = Settings {
+            ot: true,
+            ..Settings::default()
+        };
+        let p = host(ip("10.0.0.5"), &[102, 502, 44818], &[], &s, None);
+        let labels: Vec<&str> = p
+            .packets
+            .iter()
+            .filter(|x| x.kind == PacketKind::OtRequest)
+            .map(|x| x.detail.as_str())
+            .collect();
+        for function in ["0x01", "0x02", "0x03", "0x04"] {
+            assert!(
+                !labels
+                    .iter()
+                    .any(|l| l.starts_with(&format!("Modbus/TCP: function {function}"))),
+                "{function} must not be advertised by --ot: {labels:?}"
+            );
+        }
+        assert!(
+            labels.iter().any(|l| l.contains("function 0x2B")),
+            "the identification read is missing: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("S7comm")),
+            "the S7 requests are missing: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("EtherNet/IP")),
+            "the EtherNet/IP List Identity is missing: {labels:?}"
+        );
+        // The explicit command still plans its own read (one of the four address reads).
+        let request = crate::ot::readonly::ModbusRequest::read(
+            1,
+            crate::ot::readonly::ModbusFunction::ReadCoils,
+            0,
+            8,
+        )
+        .unwrap();
+        let read = ot_modbus_read(ip("10.0.0.5"), request);
+        assert!(
+            has(&read, PacketKind::OtRequest, "function 0x01"),
+            "{read:?}"
+        );
+    }
+
+    /// `--protocols` is applied to every planned detector, not only to the probe database.
+    #[test]
+    fn the_protocol_filter_reaches_every_planned_detector() {
+        let db = ProbeDb::load("").unwrap();
+        let s = Settings {
+            services: true,
+            ot: true,
+            dns: true,
+            jarm: true,
+            favicon: true,
+            protocols: vec!["ssh".into()],
+            ..Settings::default()
+        };
+        let ports = [22, 80, 443, 445, 3389, 502, 44818];
+        let p = host(ip("10.0.0.5"), &ports, &[53], &s, Some(&db));
+        for kind in [
+            PacketKind::HttpRequest,
+            PacketKind::SmbNegotiate,
+            PacketKind::TlsClientHello,
+            PacketKind::RdpNegotiate,
+            PacketKind::DnsLookup,
+            PacketKind::OtRequest,
+        ] {
+            assert!(
+                p.packets.iter().all(|x| x.kind != kind),
+                "{} was planned under --protocols ssh: {:?}",
+                kind.name(),
+                p.lines()
+            );
+        }
+        assert!(has(&p, PacketKind::SshBanner, "SSH identification"));
+        // The refused sections say why instead of vanishing silently.
+        assert!(p.notes.iter().any(|n| n.contains("--ot:")), "{:?}", p.notes);
+        assert!(
+            p.notes.iter().any(|n| n.contains("--dns:")),
+            "{:?}",
+            p.notes
+        );
+        // `--protocols http` keeps the HTTP GET and still drops the other unfiltered detectors.
+        let http = Settings {
+            protocols: vec!["http".into()],
+            ..s.clone()
+        };
+        let p = host(ip("10.0.0.5"), &[22, 80, 443, 445], &[53], &http, Some(&db));
+        assert!(has(&p, PacketKind::HttpRequest, "GET /"));
+        assert!(!kinds(&p).contains(&PacketKind::TlsClientHello));
+        assert!(!kinds(&p).contains(&PacketKind::SmbNegotiate));
+        assert!(!kinds(&p).contains(&PacketKind::SshBanner));
+    }
+
+    /// A technique the policy refuses is not planned either, and the plan says so.
+    #[test]
+    fn the_policy_reaches_every_planned_section() {
+        let db = ProbeDb::load("").unwrap();
+        let s = Settings {
+            services: true,
+            ot: true,
+            dns: true,
+            policy: crate::policy::Policy {
+                skip: vec![
+                    Technique::OtIdentify,
+                    Technique::Dns,
+                    Technique::Http,
+                    Technique::Tls,
+                    Technique::Ssh,
+                    Technique::Smb,
+                    Technique::Rdp,
+                    Technique::ServiceProbe,
+                ],
+                ..Default::default()
+            },
+            ..Settings::default()
+        };
+        let p = host(
+            ip("10.0.0.5"),
+            &[22, 80, 443, 445, 3389, 502],
+            &[53],
+            &s,
+            Some(&db),
+        );
+        for kind in [
+            PacketKind::HttpRequest,
+            PacketKind::SmbNegotiate,
+            PacketKind::TlsClientHello,
+            PacketKind::SshBanner,
+            PacketKind::RdpNegotiate,
+            PacketKind::DnsLookup,
+            PacketKind::OtRequest,
+            PacketKind::ServiceProbe,
+        ] {
+            assert!(
+                p.packets.iter().all(|x| x.kind != kind),
+                "{} was planned although the policy refuses it: {:?}",
+                kind.name(),
+                p.lines()
+            );
+        }
+        assert!(p.notes.iter().any(|n| n.contains("--ot:")));
+        assert!(p.notes.iter().any(|n| n.contains("--dns:")));
+    }
+
+    /// The two conditions the scan calls itself apply the filter and the policy too, so the dry
+    /// run and the run agree for OT identification and SNMP.
+    #[test]
+    fn the_filter_and_the_policy_reach_the_scan_conditions() {
+        let base = Settings {
+            ot: true,
+            ..Settings::default()
+        };
+        assert!(ot_identification(true, &base));
+        assert!(ot_identification(
+            false,
+            &Settings {
+                scan_nonresponders: true,
+                ..base.clone()
+            }
+        ));
+        let filtered = Settings {
+            protocols: vec!["ssh".into()],
+            ..base.clone()
+        };
+        assert!(
+            !ot_identification(true, &filtered),
+            "--protocols ssh selects no OT detector"
+        );
+        assert!(
+            ot_identification(
+                true,
+                &Settings {
+                    protocols: vec!["ot".into()],
+                    ..base.clone()
+                }
+            ),
+            "--protocols ot selects ot-identify"
+        );
+        let skipped = Settings {
+            policy: crate::policy::Policy {
+                skip: vec![Technique::OtIdentify],
+                ..Default::default()
+            },
+            ..base.clone()
+        };
+        assert!(!ot_identification(true, &skipped));
+        // SNMP: credentials, the filter and the technique all have to say yes.
+        let mut snmp = Settings {
+            snmp: Some(crate::snmp::SnmpConfig::community("2c", "lab").unwrap()),
+            ..base.clone()
+        };
+        assert!(snmp_read(true, &snmp));
+        assert!(!snmp_read(false, &snmp));
+        snmp.protocols = vec!["ssh".into()];
+        assert!(!snmp_read(true, &snmp));
+        snmp.protocols = vec!["snmp".into()];
+        snmp.policy = crate::policy::Policy {
+            skip: vec![Technique::Snmp],
+            ..Default::default()
+        };
+        assert!(!snmp_read(true, &snmp));
     }
 
     #[test]

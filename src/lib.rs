@@ -11,10 +11,12 @@ pub(crate) mod ui;
 // The engine lives in `network-scope-core`; its modules are used here under the same paths
 // (`crate::scan::Host`, `crate::risk::analyze_host`, ...).
 pub(crate) use network_scope_core::{
-    alertscript, baseline, capture, changes, core, devices, evidence, feeds, import, incremental,
-    interfaces, ipv6, mcp, monitor, nmap, notify, nvd, observations, otpassive, passive, plan,
-    presets, report, risk, scan, schema, scope, score, script, search, sendlog, service, snmp,
-    store, store_stream, syn, sync, targets, topology, trace, update, wol,
+    alertscript, audit, auth, authority, backtest, baseline, capture, changes, core, creds,
+    devices, emit, evidence, feeds, graph, host, import, incremental, interfaces, ipv6, kerberos,
+    mcp, module, monitor, nmap, notify, nvd, observations, oob, ot, otpassive, passive, plan,
+    policy, presets, report, risk, rulepack, scan, schema, scope, score, script, search, sendlog,
+    service, snmp, store, store_stream, syn, sync, targets, topology, trace, transport, update,
+    vault, web, wol,
 };
 // Research and security-research modules (ROADMAP section L).
 pub(crate) use network_scope_core::{

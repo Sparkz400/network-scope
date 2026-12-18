@@ -90,9 +90,22 @@ pub fn check_destination(destination: Ipv4Addr) -> Result<(), String> {
 }
 
 /// Sends one magic packet for `mac` to `destination` (port 9). It waits for a token of `gate`,
-/// which records the packet in the gate's sent log. Nothing is read back: a device that is
-/// already on gives no reply, and one that wakes does so on its own.
-pub fn send(mac: [u8; 6], destination: Ipv4Addr, gate: &Gate) -> Result<(), String> {
+/// which records the packet in the gate's sent log, and it requires a [`Permit`] of the `Mutate`
+/// class (PLAN.md W2): waking a machine is a durable state change, so it is the one technique in
+/// the tool that is authorised as a mutation rather than an observation.
+/// Nothing is read back: a device that is already on gives no reply, and one that wakes does so on
+/// its own.
+pub fn send(
+    mac: [u8; 6],
+    destination: Ipv4Addr,
+    permit: &crate::authority::Permit<'_, crate::authority::Mutate>,
+    gate: &Gate,
+) -> Result<(), String> {
+    debug_assert_eq!(
+        permit.technique(),
+        crate::policy::Technique::Wol,
+        "a Wake-on-LAN permit authorises the wol technique"
+    );
     check_destination(destination)?;
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(|e| e.to_string())?;
     socket.set_broadcast(true).map_err(|e| e.to_string())?;
@@ -204,12 +217,20 @@ mod tests {
         let log = std::sync::Arc::new(crate::sendlog::SentLog::new());
         let gate = Gate::new(1000).with_log(log.clone());
         let mac = [0x02, 0x4E, 0x53, 0x01, 0x02, 0x03];
+        // A permit of the Mutate class is required to send at all (PLAN.md W2).
+        let mut cx = crate::authority::Cx::new(
+            &gate,
+            crate::authority::Lease::explicit(crate::policy::Technique::Wol),
+        );
+        let permit = cx
+            .authorize::<crate::authority::Mutate>(crate::policy::Technique::Wol)
+            .unwrap();
         // Port 9 is fixed, so the real send is only checked for its refusals and its log;
         // the datagram itself is built by `magic_packet` (tested above).
-        let e = send(mac, "8.8.8.8".parse().unwrap(), &gate).unwrap_err();
+        let e = send(mac, "8.8.8.8".parse().unwrap(), &permit, &gate).unwrap_err();
         assert!(e.contains("public"));
         assert!(log.is_empty(), "a refused send records nothing");
-        send(mac, Ipv4Addr::LOCALHOST, &gate).unwrap();
+        send(mac, Ipv4Addr::LOCALHOST, &permit, &gate).unwrap();
         let snapshot = log.snapshot();
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].kind, PacketKind::WakeOnLan);

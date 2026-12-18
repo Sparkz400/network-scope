@@ -37,7 +37,12 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
         None
     };
     let sent = std::sync::Arc::new(crate::sendlog::SentLog::new());
-    let run = passive::start_logged(interface.clone(), seconds, source, sent.clone());
+    // The DCP Identify frame is a read-only industrial request: an explicit `dcp` command is the
+    // consent, and the frame still needs a permit minted from this lease (PLAN.md W2).
+    let effective = crate::ui::args::policy_from_options(opts)?.resolve();
+    let lease =
+        crate::authority::Lease::for_explicit(&effective, crate::policy::Technique::DcpIdentify);
+    let run = passive::start_logged(interface.clone(), seconds, source, sent.clone(), lease);
     // Ctrl+C cancels the capture; what was observed until then is saved as partial.
     let stop = crate::ui::interrupt::flag();
     let items = std::iter::from_fn(|| {

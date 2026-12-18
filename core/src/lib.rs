@@ -111,33 +111,45 @@
 pub mod alertscript;
 pub mod appdir;
 pub(crate) mod arp;
+pub mod audit;
+pub mod auth;
+pub mod authority;
 pub mod backoff;
+pub mod backtest;
 pub mod baseline;
 pub mod capture;
 pub mod changes;
 pub mod compliance;
 pub mod core;
+pub mod creds;
 pub mod csaf;
 pub mod cyclonedx;
 pub mod devices;
+pub mod emit;
 pub mod evidence;
 pub mod favicon;
 pub mod feeds;
 pub(crate) mod fingerprint;
+pub mod graph;
+pub mod host;
 pub mod identity;
 pub mod import;
 pub mod incremental;
 pub mod interfaces;
 pub mod ipv6;
 pub mod jarm;
+pub mod kerberos;
+pub mod ledger;
 pub mod localnets;
 pub mod mcp;
+pub mod module;
 pub mod monitor;
 pub mod netmap;
 pub mod nmap;
 pub mod notify;
 pub mod nvd;
 pub mod observations;
+pub mod oob;
 pub(crate) mod osfp;
 pub mod ot;
 pub mod otdevice;
@@ -149,6 +161,7 @@ pub mod pcapfile;
 pub mod pivot;
 pub mod plan;
 pub(crate) mod platform;
+pub mod policy;
 pub mod portorder;
 pub mod presets;
 pub(crate) mod probes;
@@ -158,6 +171,7 @@ pub mod report;
 pub mod research;
 pub mod risk;
 pub(crate) mod rtt;
+pub mod rulepack;
 pub mod sbom;
 pub mod scan;
 pub mod schedule;
@@ -175,12 +189,17 @@ pub mod store_stream;
 pub mod syn;
 pub mod sync;
 pub mod targets;
+pub mod text;
 pub(crate) mod tls;
 pub mod topology;
 pub mod trace;
+pub mod transport;
 pub(crate) mod udp;
 pub mod update;
+pub mod vault;
 pub mod vex;
+pub mod web;
+pub mod wire;
 pub mod wirecap;
 pub mod wol;
 
@@ -189,3 +208,22 @@ pub mod fuzz;
 
 #[doc(hidden)]
 pub use ot::readonly as ot_readonly;
+
+/// Serialisation for tests that change process environment variables.
+///
+/// The environment is process-global: two tests that set the same variable (the vault passphrase,
+/// a token) race with each other and fail intermittently. Every test that writes an environment
+/// variable takes this lock first, which makes the failure impossible rather than rare.
+#[cfg(test)]
+pub(crate) mod testlock {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[allow(dead_code)] // every env-writing test takes it; not all crates test binaries do
+    pub(crate) fn env() -> MutexGuard<'static, ()> {
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}

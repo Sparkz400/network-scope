@@ -36,6 +36,15 @@ pub struct Gate {
     safe: bool,
     /// Every packet that takes a token (or is noted) is counted here, per scan.
     log: Arc<SentLog>,
+    /// What this gate authorises: the run's hazard ceiling and (optionally) a packet budget.
+    /// The default is the standard policy with no budget, so an ordinary scan needs no ceremony.
+    lease: crate::authority::Lease,
+    /// Permits minted so far, for the lease's budget.
+    issued: std::sync::atomic::AtomicU64,
+    /// The pivot route this run dials through (`--route`), or `None` for direct connections.
+    /// Carried on the gate because the gate is already threaded to every sender, so a new dialer
+    /// cannot forget the route (PLAN.md W4).
+    route: Option<std::sync::Arc<crate::transport::Route>>,
 }
 impl Gate {
     pub fn unlimited() -> Self {
@@ -43,7 +52,68 @@ impl Gate {
             bucket: None,
             safe: false,
             log: Arc::new(SentLog::new()),
+            lease: crate::authority::Lease::unbounded(&crate::policy::Policy::default().resolve()),
+            issued: std::sync::atomic::AtomicU64::new(0),
+            route: None,
         }
+    }
+    /// Replaces the lease (the run's policy ceiling, or an attended packet budget).
+    pub fn with_lease(mut self, lease: crate::authority::Lease) -> Self {
+        self.lease = lease;
+        self
+    }
+    /// The lease this gate authorises under.
+    pub fn lease(&self) -> &crate::authority::Lease {
+        &self.lease
+    }
+    /// Sets the pivot route this run's connections go through.
+    pub fn with_route(mut self, route: std::sync::Arc<crate::transport::Route>) -> Self {
+        self.route = Some(route);
+        self
+    }
+    /// The route, or `None` when connections are direct.
+    pub fn route(&self) -> Option<&crate::transport::Route> {
+        self.route.as_deref()
+    }
+    /// Authorises one use of `technique` as class `C` (PLAN.md W2).
+    ///
+    /// This is the minter a scan's concurrent senders use: a scan is one long session shared by
+    /// many tasks, so the gate itself carries the lease and hands out permits. A standalone
+    /// command uses [`crate::authority::Cx`] instead, where the session is a lexical scope.
+    pub fn authorize<C: crate::authority::Class>(
+        &self,
+        technique: crate::policy::Technique,
+    ) -> Result<crate::authority::Permit<'_, C>, crate::authority::Denial> {
+        use crate::authority::Denial;
+        let hazard = technique.hazard();
+        if hazard != C::HAZARD {
+            return Err(Denial::WrongClass {
+                technique,
+                asked: C::HAZARD,
+                is: hazard,
+            });
+        }
+        // The lease carries the run's `--only`/`--skip` and credential dial, so a sender cannot
+        // emit a technique the operator switched off even when it composes the call itself.
+        if let Some(selection) = &self.lease.selection {
+            selection.allows(technique)?;
+        }
+        if hazard.rank() > self.lease.ceiling.rank() {
+            return Err(Denial::AboveCeiling {
+                technique,
+                ceiling: self.lease.ceiling,
+            });
+        }
+        let seq = self
+            .issued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if seq > self.lease.packets {
+            return Err(Denial::BudgetExhausted {
+                budget: self.lease.packets,
+            });
+        }
+        Ok(crate::authority::Permit::issue(technique, seq))
     }
     /// Counts the packets of this gate in `log` (the scan's sent log) instead of a private one.
     pub fn with_log(mut self, log: Arc<SentLog>) -> Self {
@@ -101,6 +171,9 @@ impl Gate {
             })),
             safe: false,
             log: Arc::new(SentLog::new()),
+            lease: crate::authority::Lease::unbounded(&crate::policy::Policy::default().resolve()),
+            issued: std::sync::atomic::AtomicU64::new(0),
+            route: None,
         }
     }
     pub async fn wait(&self) {
@@ -162,6 +235,33 @@ fn hostname_from(name: String) -> String {
         String::new()
     } else {
         name
+    }
+}
+
+/// Opens the TCP connection a protocol engine needs, through the run's pivot when one is set.
+///
+/// The callers have already recorded what they are about to send (a ClientHello, a JARM probe, an
+/// OT request); this is the transport alone, so it takes no packet token. `--route` must reach
+/// every TCP connection, or a scan can silently fall back to the direct path it was told to avoid.
+pub(crate) async fn tcp_connect(
+    ip: IpAddr,
+    port: u16,
+    limit: Duration,
+    gate: &Gate,
+) -> Option<tokio::net::TcpStream> {
+    match gate.route() {
+        None => tokio::time::timeout(limit, tokio::net::TcpStream::connect((ip, port)))
+            .await
+            .ok()?
+            .ok(),
+        Some(route) => {
+            let permit = gate
+                .authorize::<crate::authority::Traverse>(crate::policy::Technique::SocksPivot)
+                .ok()?;
+            crate::transport::dial(route, &format!("{ip}:{port}"), limit, &permit)
+                .await
+                .ok()
+        }
     }
 }
 
@@ -315,6 +415,8 @@ struct Ctx {
     arp: Vec<Raw<crate::arp::ArpEngine>>,
     arp_error: Option<String>,
     probes: Option<ProbeDb>,
+    /// `--protocols`: which service detectors may run (empty: all).
+    protocols: Vec<String>,
     udp_ports: Vec<u16>,
     scripts: Option<crate::script::Scripts>,
     /// The scan a repeat scan is based on (`--incremental`), if any.
@@ -337,17 +439,31 @@ pub async fn execute(
     previous: Option<Arc<crate::incremental::Previous>>,
 ) {
     let s = Arc::new(s);
-    let gate = Arc::new(
-        if s.safe {
-            Gate::new(s.delay.max(100)).with_safe(true)
-        } else if s.max_rate > 0 {
-            let rate = f64::from(s.max_rate);
-            Gate::per_second(rate, (rate / 10.0).max(1.0))
-        } else {
-            Gate::unlimited()
+    let gate = if s.safe {
+        Gate::new(s.delay.max(100)).with_safe(true)
+    } else if s.max_rate > 0 {
+        let rate = f64::from(s.max_rate);
+        Gate::per_second(rate, (rate / 10.0).max(1.0))
+    } else {
+        Gate::unlimited()
+    }
+    .with_log(sent)
+    // The gate carries the run's lease, so every sender that mints a permit from it is
+    // bounded by the policy ceiling the user chose (PLAN.md W2).
+    .with_lease(crate::authority::Lease::unbounded(&s.policy.resolve()));
+    // A run with `--route` sends every TCP connection through the pivot; the gate carries the
+    // parsed route so no dialer has to know about it (PLAN.md W4).
+    // The command line already validated the route; a settings value built elsewhere that does
+    // not parse falls back to a direct run rather than sending traffic through an unchecked chain.
+    let gate = if s.route.is_empty() {
+        gate
+    } else {
+        match crate::transport::Route::parse(&s.route) {
+            Ok(route) => gate.with_route(std::sync::Arc::new(route)),
+            Err(_) => gate,
         }
-        .with_log(sent),
-    );
+    };
+    let gate = Arc::new(gate);
     // UDP payload probes come from the same database (registered process-wide by `load`), so
     // `--probes FILE` also applies to a UDP-only scan; the value itself is only kept for TCP.
     let probes = if s.services || s.udp {
@@ -404,7 +520,11 @@ pub async fn execute(
                 syn_errors.push("Set the interface's source IPv4".to_string());
                 continue;
             };
-            match SynEngine::start(&per, gate.clone()) {
+            match SynEngine::start(
+                &per,
+                gate.clone(),
+                crate::authority::Lease::unbounded(&per.policy.resolve()),
+            ) {
                 Ok(engine) => syn.push(Raw {
                     engine,
                     spec: spec.clone(),
@@ -423,7 +543,11 @@ pub async fn execute(
                 arp_errors.push("Set the interface's source IPv4".to_string());
                 continue;
             };
-            match crate::arp::ArpEngine::start(&per, gate.clone()) {
+            match crate::arp::ArpEngine::start(
+                &per,
+                gate.clone(),
+                crate::authority::Lease::unbounded(&per.policy.resolve()),
+            ) {
                 Ok(engine) => arp.push(Raw {
                     engine,
                     spec: spec.clone(),
@@ -447,6 +571,7 @@ pub async fn execute(
         arp,
         arp_error,
         probes,
+        protocols: s.protocols.clone(),
         udp_ports,
         scripts,
         previous,
@@ -493,6 +618,9 @@ pub async fn execute(
             _ = sleep(Duration::from_millis(20)) => {}
         }
     }
+    // Seal the send ledger: the counts a report shows are the counts the chain ends on. A scan
+    // stopped early seals what it did send, which is the honest answer for a partial run.
+    ctx.gate.log().seal_ledger();
 }
 
 struct PortProbe {
@@ -508,9 +636,14 @@ async fn neighbor_lookup(h: &mut Host, ctx: &Ctx) -> bool {
     ctx.gate
         .wait_for(PacketKind::NeighborLookup, "OS neighbor lookup")
         .await;
-    run_blocking(&ctx.blocking, move || crate::platform::neighbor_probe(ip))
-        .await
-        .is_some_and(|answer| apply_neighbor(h, answer))
+    // The plan already decided this host gets a lookup (policy included); the token records that
+    // decision for the OS-layer send below.
+    let allowed = crate::authority::Allowed::explicit(crate::policy::Technique::ArpLookup);
+    run_blocking(&ctx.blocking, move || {
+        crate::platform::neighbor_probe(ip, allowed)
+    })
+    .await
+    .is_some_and(|answer| apply_neighbor(h, answer))
 }
 
 /// A task that is aborted when its handle is dropped (a stopped scan, or an answer not needed).
@@ -850,8 +983,17 @@ async fn traceroute(
                 None => s.clone(),
             };
             let gate = ctx.gate.clone();
+            let lease = crate::authority::Lease::unbounded(&settings.policy.resolve());
             let done = run_blocking(&ctx.blocking, move || {
-                crate::syn::tcp_trace(&settings, v4, port, settings.trace_hops, timeout, &gate)
+                crate::syn::tcp_trace(
+                    &settings,
+                    v4,
+                    port,
+                    settings.trace_hops,
+                    timeout,
+                    &gate,
+                    &lease,
+                )
             })
             .await
             .unwrap_or_else(|| Err("traceroute task ended".into()));
@@ -999,7 +1141,11 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
             ctx.gate
                 .wait_for(PacketKind::NeighborLookup, "OS neighbor lookup")
                 .await;
-            run_blocking(&ctx.blocking, move || crate::platform::neighbor_probe(ip)).await
+            let allowed = crate::authority::Allowed::explicit(crate::policy::Technique::ArpLookup);
+            run_blocking(&ctx.blocking, move || {
+                crate::platform::neighbor_probe(ip, allowed)
+            })
+            .await
         }))
     });
     if crate::plan::icmp_echoes(&s) > 0 {
@@ -1011,7 +1157,12 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
                 .await;
             let ctx = ctx.clone();
             echoes.spawn(async move {
-                run_blocking(&ctx.blocking, move || crate::platform::echo(ip, timeout)).await
+                let allowed =
+                    crate::authority::Allowed::explicit(crate::policy::Technique::IcmpEcho);
+                run_blocking(&ctx.blocking, move || {
+                    crate::platform::echo(ip, timeout, allowed)
+                })
+                .await
             });
         }
         while let Some(result) = echoes.join_next().await {
@@ -1332,14 +1483,23 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
             tasks.spawn(async move {
                 // A repeat scan first checks whether the service still says the same thing.
                 let fp = if repeat {
-                    crate::service::fingerprint(ip, port, limit, &ctx.gate).await
+                    crate::service::fingerprint(ip, port, limit, &ctx.gate, &ctx.protocols).await
                 } else {
                     None
                 };
                 let same = fp.is_some() && fp == known_fp;
                 let found = match &ctx.probes {
                     Some(db) if !same => {
-                        crate::service::detect(ip, port, limit, db, &ctx.gate, rounds).await
+                        crate::service::detect(
+                            ip,
+                            port,
+                            limit,
+                            db,
+                            &ctx.gate,
+                            rounds,
+                            &ctx.protocols,
+                        )
+                        .await
                     }
                     _ => None,
                 };
@@ -1393,7 +1553,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     // JARM: ten extra hellos per port that service detection found to speak TLS. Opt-in, never
     // in Safe Mode, one port at a time, every connection through the rate gate, and never on
     // industrial or printer ports.
-    if crate::jarm::enabled(&s) && !gov.paused() {
+    if crate::jarm::enabled(&s)
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_JARM)
+        && !gov.paused()
+    {
         let limit = Duration::from_millis(u64::from(s.port_timeout.clamp(500, 5000)));
         let tls_ports: Vec<u16> = h
             .open
@@ -1529,7 +1692,7 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
         && crate::plan::snmp_read(h.responding, &s)
         && !gov.paused()
     {
-        match crate::snmp::collect(ip, config, s.safe, s.port_timeout, &ctx.gate).await {
+        match crate::snmp::collect(ip, config, s.safe, s.port_timeout, &ctx.gate, &s.policy).await {
             Ok(found) => {
                 h.responding = true;
                 for text in &found.notes {
@@ -1557,7 +1720,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     // Favicon: one GET /favicon.ico per web port that answered as HTTP(S). Opt-in, never in Safe
     // Mode, never on industrial hosts (so after the OT identification), one request at a time
     // through the rate gate.
-    if crate::favicon::enabled(&s) && !gov.paused() {
+    if crate::favicon::enabled(&s)
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_FAVICON)
+        && !gov.paused()
+    {
         let limit = Duration::from_millis(u64::from(s.port_timeout.clamp(500, 5000)));
         for (port, secure) in crate::favicon::candidates(&h) {
             if gov.paused() {
@@ -1593,7 +1759,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
         }
         h.trace = hops;
     }
-    if h.responding && s.dns {
+    if h.responding
+        && s.dns
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_DNS)
+    {
         ctx.gate.note(
             PacketKind::DnsLookup,
             "reverse lookup via the system resolver",
@@ -1612,7 +1781,9 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     if let Some(p) = &base {
         crate::incremental::mark(&mut h, p.id, probed_sample.as_deref(), &carried);
     }
-    if ctx.scripts.is_some() {
+    if ctx.scripts.is_some()
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_SCRIPT)
+    {
         // Rhai may run up to its wall-time limit per script; keep it off the async workers.
         let fallback = h.clone();
         let script_ctx = ctx.clone();
@@ -2219,6 +2390,7 @@ mod tests",
             arp: vec![],
             arp_error: None,
             probes: None,
+            protocols: vec![],
             udp_ports: vec![],
             scripts: None,
             previous: None,

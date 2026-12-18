@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:ot-program-diff:v1",
+  "title": "OT program diff",
+  "description": "Output of diff LEFT RIGHT --ot --format json: the OT identity fields the read-only probes reported in two scans, compared per device, with what each class of change proves and does not prove.",
+  "type": "object",
+  "required": [
+    "schema",
+    "left_scan",
+    "right_scan",
+    "devices",
+    "appeared",
+    "vanished",
+    "fields_compared",
+    "changed",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/ot-program-diff/v1"
+    },
+    "left_scan": {
+      "type": "integer"
+    },
+    "right_scan": {
+      "type": "integer"
+    },
+    "devices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ip",
+          "changes",
+          "unchanged",
+          "present_before",
+          "present_after"
+        ],
+        "properties": {
+          "ip": {
+            "type": "string"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "ip",
+                "key",
+                "class",
+                "proves",
+                "does_not_prove"
+              ],
+              "properties": {
+                "ip": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "description": "The OT identity key, e.g. S7.component_ident"
+                },
+                "class": {
+                  "enum": [
+                    "firmware",
+                    "hardware",
+                    "identity",
+                    "other"
+                  ]
+                },
+                "from": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The older value; null when the field is new"
+                },
+                "to": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The newer value; null when the field is gone"
+                },
+                "proves": {
+                  "type": "string"
+                },
+                "does_not_prove": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "unchanged": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "present_before": {
+            "type": "boolean"
+          },
+          "present_after": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "appeared": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "vanished": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "fields_compared": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "changed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

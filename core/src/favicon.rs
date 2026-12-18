@@ -27,8 +27,7 @@
 use crate::{core::Gate, pivot, scan::Host, sendlog::PacketKind};
 use std::{net::IpAddr, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     time::timeout,
 };
 
@@ -95,7 +94,7 @@ pub enum Fetched {
 /// Asks one web port for `/favicon.ico` (one request through the rate gate).
 pub async fn fetch(ip: IpAddr, port: u16, secure: bool, limit: Duration, gate: &Gate) -> Fetched {
     gate.wait_for(PacketKind::HttpRequest, DETAIL).await;
-    let Ok(Ok(tcp)) = timeout(limit, TcpStream::connect((ip, port))).await else {
+    let Some(tcp) = crate::core::tcp_connect(ip, port, limit, gate).await else {
         return Fetched::Failed;
     };
     let request = crate::service::http_request_for("/favicon.ico", ip, port);
@@ -132,7 +131,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     (peer, note): (std::net::SocketAddr, &str),
 ) -> Option<Vec<u8>> {
     gate.log().capture(peer, false, true, request, note);
-    s.write_all(request).await.ok()?;
+    let permit = gate
+        .authorize::<crate::authority::Observe>(crate::policy::Technique::Favicon)
+        .ok()?;
+    crate::wire::write_all(s, request, &permit).await.ok()?;
     let mut data = vec![];
     let mut chunk = [0u8; 8192];
     while data.len() < MAX_RESPONSE {

@@ -16,11 +16,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use x509_parser::{prelude::*, public_key::PublicKey};
 
@@ -522,15 +518,19 @@ async fn hello(
     version: u16,
     suites: &[u16],
     limit: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    gate: &Gate,
 ) -> Result<Reply, String> {
-    let mut stream = timeout(limit, TcpStream::connect((ip, port)))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    stream
-        .write_all(&client_hello(version, suites, random32()))
-        .await
-        .map_err(|e| e.to_string())?;
+    let Some(mut stream) = crate::core::tcp_connect(ip, port, limit, gate).await else {
+        return Err("connect timed out".to_string());
+    };
+    crate::wire::write_all(
+        &mut stream,
+        &client_hello(version, suites, random32()),
+        permit,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let mut data = vec![];
     let mut chunk = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + limit;
@@ -701,17 +701,19 @@ fn x25519_share() -> [u8; 32] {
         .unwrap_or(base)
 }
 
-async fn hello13(ip: IpAddr, port: u16, suites: &[u16], limit: Duration) -> First {
-    let Ok(Ok(mut stream)) = timeout(limit, TcpStream::connect((ip, port))).await else {
+async fn hello13(
+    ip: IpAddr,
+    port: u16,
+    suites: &[u16],
+    limit: Duration,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    gate: &Gate,
+) -> First {
+    let Some(mut stream) = crate::core::tcp_connect(ip, port, limit, gate).await else {
         return First::Other;
     };
-    if stream
-        .write_all(&client_hello13(
-            suites,
-            random32(),
-            random32(),
-            x25519_share(),
-        ))
+    let frame = client_hello13(suites, random32(), random32(), x25519_share());
+    if crate::wire::write_all(&mut stream, &frame, permit)
         .await
         .is_err()
     {
@@ -756,7 +758,11 @@ pub async fn enumerate13(
         budget -= 1;
         gate.wait_for(PacketKind::TlsClientHello, "TLS 1.3 suite enumeration")
             .await;
-        match hello13(ip, port, &offered, limit).await {
+        let Ok(permit) = gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Tls)
+        else {
+            return (chosen, !exhausted, ja3s);
+        };
+        match hello13(ip, port, &offered, limit, &permit, gate).await {
             First::Hello(h)
                 if h.selected_version == Some(0x0304) && offered.contains(&h.cipher) =>
             {
@@ -842,7 +848,12 @@ pub async fn enumerate(
                     "TLS version and cipher enumeration",
                 )
                 .await;
-                match hello(ip, port, version, &suites, limit).await {
+                let Ok(permit) =
+                    gate.authorize::<crate::authority::Observe>(crate::policy::Technique::Tls)
+                else {
+                    return None;
+                };
+                match hello(ip, port, version, &suites, limit, &permit, gate).await {
                     Ok(Reply::Accepted {
                         version: v,
                         cipher,
@@ -1056,6 +1067,7 @@ pub async fn inspect_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn dates() {

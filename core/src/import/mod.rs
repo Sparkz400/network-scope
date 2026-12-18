@@ -496,7 +496,15 @@ fn pseudo_device(d: &Imported, declared_names: bool) -> Option<Device> {
     }
     for n in &d.names {
         if declared_names {
-            add(IdKind::DeclaredName, n.clone());
+            // The names in this row are the operator's own (an AD computer, a NetBox device, a CSV
+            // column they wrote), not something a device claimed. The type says so, and a ratchet
+            // test keeps every other constructor out of `DeclaredName` (PLAN.md W3 stage 2).
+            add(
+                IdKind::DeclaredName,
+                crate::text::OperatorText::from_import(n)
+                    .as_str()
+                    .to_string(),
+            );
         } else {
             add(IdKind::Hostname, n.clone());
         }

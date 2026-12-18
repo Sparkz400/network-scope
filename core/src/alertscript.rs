@@ -144,7 +144,10 @@ fn write_file(dir: &Path, name: &str, text: &str, append: bool) -> Result<(), St
 }
 
 fn clip(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(500).collect()
+    // Device text reaches these strings (a banner, a name, an NTLM field). Escaping first means a
+    // value cannot smuggle a line break, an ANSI sequence or a backtick into a script argument, a
+    // finding title or a note (PLAN.md W3 stage 2).
+    crate::text::escape(s).chars().take(500).collect()
 }
 
 impl AlertScript {

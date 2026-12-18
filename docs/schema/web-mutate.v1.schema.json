@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:web-mutate:v1",
+  "title": "HTTP write with cleanup",
+  "description": "Output of web mutate --format json: the write, read-back and cleanup steps of one HTTP mutation, and the cleanup outcome as its own verdict. A run that leaves a file behind is reported as such and exits non-zero.",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "file",
+    "steps",
+    "cleanup",
+    "dry_run",
+    "round_trip"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/web-mutate/v1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "file": {
+      "type": "string",
+      "description": "The generated path the run wrote beside the target"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "action",
+          "url",
+          "status",
+          "ok",
+          "detail"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "PUT, GET or DELETE"
+          },
+          "url": {
+            "type": "string"
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "cleanup": {
+      "enum": [
+        "deleted",
+        "still-present",
+        "not-attempted",
+        "not-needed"
+      ]
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "round_trip": {
+      "type": "boolean",
+      "description": "The write was accepted and served back"
+    }
+  }
+}

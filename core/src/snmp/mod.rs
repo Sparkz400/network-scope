@@ -331,8 +331,14 @@ impl SnmpSocket {
         socket.connect(target).await?;
         Ok(Self(socket))
     }
-    pub async fn send(&self, datagram: &Datagram) -> io::Result<usize> {
-        self.0.send(&datagram.bytes).await
+    /// Sends one datagram through the chokepoint: SNMP requests are `Observe` traffic and are
+    /// counted by the permit's ledger like every other probe.
+    pub async fn send(
+        &self,
+        datagram: &Datagram,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> io::Result<usize> {
+        crate::wire::udp_send_async(&self.0, &datagram.bytes, permit).await
     }
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.recv(buf).await
