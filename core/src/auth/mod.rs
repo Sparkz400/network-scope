@@ -22,6 +22,8 @@ pub mod smb;
 
 use std::collections::BTreeMap;
 
+use crate::policy::{Denial, Effective, Technique};
+
 /// Where the lockout numbers came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -226,6 +228,71 @@ pub fn preflight(
     })
 }
 
+/// Reads the lockout assertion shared by every credentialed command.
+///
+/// The threshold is the one flag that turns an unknown policy into a known one; the window only
+/// qualifies it. `None` means the operator asserted nothing, which the preflight refuses.
+pub fn lockout_from(
+    threshold: Option<&str>,
+    window: Option<&str>,
+) -> Result<Option<Lockout>, String> {
+    let Some(threshold) = threshold else {
+        return Ok(None);
+    };
+    let threshold: u32 = threshold.trim().parse().map_err(|_| {
+        "Invalid --lockout-threshold (a number; 0 means the domain disables lockout)".to_string()
+    })?;
+    let window: u32 = match window {
+        Some(text) => text.trim().parse().map_err(|_| {
+            "Invalid --lockout-window (a whole number of minutes; omit it when the policy has none)"
+                .to_string()
+        })?,
+        None => 0,
+    };
+    Ok(Some(Lockout::asserted(
+        (threshold != 0).then_some(threshold),
+        (window != 0).then_some(window),
+    )))
+}
+
+/// The one preflight a credentialed command runs.
+///
+/// The policy dial is checked first: a technique the run may not use is refused regardless of the
+/// numbers. Then the D7 arithmetic decides how many attempts the domain tolerates. Both `auth-check`
+/// and the credentialed `kerberos directory`/`adcs` paths go through this, so the two cannot drift.
+pub fn preflight_credentialed(
+    lockout: Option<Lockout>,
+    technique: Technique,
+    effective: &Effective,
+    accounts: usize,
+    options: SprayOptions,
+) -> Result<Plan, String> {
+    effective
+        .allows(technique)
+        .map_err(|denial: Denial| denial.explain(technique, effective.ceiling))?;
+    preflight(lockout, accounts, options).map_err(|refusal| refusal.explain())
+}
+
+/// Refuses more than one attempt per account when the asserted policy has no observation window.
+///
+/// A threshold and its window are one policy, and this program does not track the window across
+/// invocations: spreading attempts over an untracked period is not fewer attempts. One attempt per
+/// account stays available without the flag, because that is the documented single-check path.
+pub fn require_window_for_repeats(
+    lockout: Option<&Lockout>,
+    per_account: u32,
+) -> Result<(), String> {
+    if per_account > 1 && lockout.is_some_and(|policy| policy.window_minutes.is_none()) {
+        return Err(
+            "more than one attempt per account needs --lockout-window: the lockout threshold and \
+             its observation window are one policy, and this run does not track the window between \
+             invocations"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +412,73 @@ mod tests {
         assert_eq!(options.per_account, 1);
         let plan = preflight(Some(Lockout::asserted(Some(5), None)), 3, options).unwrap();
         assert_eq!(plan.per_account, 1);
+    }
+
+    #[test]
+    fn the_lockout_flags_are_read_the_same_way_everywhere() {
+        assert_eq!(lockout_from(None, None).unwrap(), None);
+        let asserted = lockout_from(Some("5"), Some("30")).unwrap().unwrap();
+        assert_eq!(asserted.threshold, Some(5));
+        assert_eq!(asserted.window_minutes, Some(30));
+        // 0 means "disabled" for the threshold and "none" for the window.
+        let disabled = lockout_from(Some("0"), None).unwrap().unwrap();
+        assert_eq!(disabled.threshold, None);
+        assert_eq!(disabled.window_minutes, None);
+        for (threshold, window) in [(Some("many"), None), (Some("5"), Some("soon"))] {
+            let error = lockout_from(threshold, window).unwrap_err();
+            assert!(error.contains("--lockout-"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_credentialed_preflight_checks_the_policy_before_the_numbers() {
+        let effective = crate::policy::Policy {
+            credentials: Some(false),
+            ..Default::default()
+        }
+        .resolve();
+        let error = preflight_credentialed(
+            Some(Lockout::asserted(Some(5), Some(30))),
+            Technique::LdapBind,
+            &effective,
+            1,
+            SprayOptions::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("needs credentials"), "{error}");
+        // With credentials allowed, the numbers decide.
+        let effective = Effective::default();
+        assert!(
+            preflight_credentialed(
+                None,
+                Technique::LdapBind,
+                &effective,
+                1,
+                SprayOptions::default()
+            )
+            .unwrap_err()
+            .contains("unknown")
+        );
+        let plan = preflight_credentialed(
+            Some(Lockout::asserted(Some(3), Some(30))),
+            Technique::LdapBind,
+            &effective,
+            1,
+            SprayOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.per_account, 1, "one bind, and the cap allows it");
+    }
+
+    #[test]
+    fn repeated_attempts_need_a_window_and_a_single_attempt_does_not() {
+        let no_window = Lockout::asserted(Some(5), None);
+        let with_window = Lockout::asserted(Some(5), Some(30));
+        assert!(require_window_for_repeats(Some(&no_window), 1).is_ok());
+        let error = require_window_for_repeats(Some(&no_window), 2).unwrap_err();
+        assert!(error.contains("--lockout-window"), "{error}");
+        assert!(require_window_for_repeats(Some(&with_window), 2).is_ok());
+        // An unknown policy is the preflight's refusal, not this one.
+        assert!(require_window_for_repeats(None, 2).is_ok());
     }
 }

@@ -93,6 +93,11 @@ impl Gate {
                 is: hazard,
             });
         }
+        // The lease carries the run's `--only`/`--skip` and credential dial, so a sender cannot
+        // emit a technique the operator switched off even when it composes the call itself.
+        if let Some(selection) = &self.lease.selection {
+            selection.allows(technique)?;
+        }
         if hazard.rank() > self.lease.ceiling.rank() {
             return Err(Denial::AboveCeiling {
                 technique,
@@ -230,6 +235,33 @@ fn hostname_from(name: String) -> String {
         String::new()
     } else {
         name
+    }
+}
+
+/// Opens the TCP connection a protocol engine needs, through the run's pivot when one is set.
+///
+/// The callers have already recorded what they are about to send (a ClientHello, a JARM probe, an
+/// OT request); this is the transport alone, so it takes no packet token. `--route` must reach
+/// every TCP connection, or a scan can silently fall back to the direct path it was told to avoid.
+pub(crate) async fn tcp_connect(
+    ip: IpAddr,
+    port: u16,
+    limit: Duration,
+    gate: &Gate,
+) -> Option<tokio::net::TcpStream> {
+    match gate.route() {
+        None => tokio::time::timeout(limit, tokio::net::TcpStream::connect((ip, port)))
+            .await
+            .ok()?
+            .ok(),
+        Some(route) => {
+            let permit = gate
+                .authorize::<crate::authority::Traverse>(crate::policy::Technique::SocksPivot)
+                .ok()?;
+            crate::transport::dial(route, &format!("{ip}:{port}"), limit, &permit)
+                .await
+                .ok()
+        }
     }
 }
 
@@ -1451,7 +1483,7 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
             tasks.spawn(async move {
                 // A repeat scan first checks whether the service still says the same thing.
                 let fp = if repeat {
-                    crate::service::fingerprint(ip, port, limit, &ctx.gate).await
+                    crate::service::fingerprint(ip, port, limit, &ctx.gate, &ctx.protocols).await
                 } else {
                     None
                 };
@@ -1521,7 +1553,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     // JARM: ten extra hellos per port that service detection found to speak TLS. Opt-in, never
     // in Safe Mode, one port at a time, every connection through the rate gate, and never on
     // industrial or printer ports.
-    if crate::jarm::enabled(&s) && !gov.paused() {
+    if crate::jarm::enabled(&s)
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_JARM)
+        && !gov.paused()
+    {
         let limit = Duration::from_millis(u64::from(s.port_timeout.clamp(500, 5000)));
         let tls_ports: Vec<u16> = h
             .open
@@ -1685,7 +1720,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     // Favicon: one GET /favicon.ico per web port that answered as HTTP(S). Opt-in, never in Safe
     // Mode, never on industrial hosts (so after the OT identification), one request at a time
     // through the rate gate.
-    if crate::favicon::enabled(&s) && !gov.paused() {
+    if crate::favicon::enabled(&s)
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_FAVICON)
+        && !gov.paused()
+    {
         let limit = Duration::from_millis(u64::from(s.port_timeout.clamp(500, 5000)));
         for (port, secure) in crate::favicon::candidates(&h) {
             if gov.paused() {
@@ -1721,7 +1759,10 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
         }
         h.trace = hops;
     }
-    if h.responding && s.dns {
+    if h.responding
+        && s.dns
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_DNS)
+    {
         ctx.gate.note(
             PacketKind::DnsLookup,
             "reverse lookup via the system resolver",
@@ -1740,7 +1781,9 @@ async fn scan_host(ip: IpAddr, ports: Arc<Vec<u16>>, s: Arc<Settings>, ctx: Arc<
     if let Some(p) = &base {
         crate::incremental::mark(&mut h, p.id, probed_sample.as_deref(), &carried);
     }
-    if ctx.scripts.is_some() {
+    if ctx.scripts.is_some()
+        && crate::service::protocol_selected(&ctx.protocols, crate::plan::DETECTOR_SCRIPT)
+    {
         // Rhai may run up to its wall-time limit per script; keep it off the async workers.
         let fallback = h.clone();
         let script_ctx = ctx.clone();

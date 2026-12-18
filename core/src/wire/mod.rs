@@ -16,9 +16,13 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 pub mod census;
 
-/// Writes `buf` to `stream`. The permit is the authority for the write and must be of the
-/// `Observe` class: everything on this path is a request whose reply the scan reads, not a
-/// mutation.
+/// Writes `buf` to `stream`. The permit is the authority for the write; its class is whatever the
+/// caller obtained, and the caller is what makes the class honest (an identification request takes
+/// `Observe`, a `web mutate` round trip takes `Mutate`, an OT request takes `OtRead`). The class
+/// cannot be narrowed here because the same helper serves all three, but the *technique* is not
+/// trusted either: it was checked against the run's `--only`/`--skip`/credential dial at the mint
+/// (see `authority::Selection`), so a permit for a technique the operator switched off cannot be
+/// minted at all.
 pub async fn write_all<C, S>(
     stream: &mut S,
     buf: &[u8],
@@ -67,7 +71,7 @@ pub fn socket_send_to(
 }
 
 /// Sends one UDP datagram on a connected socket. Same rule as [`write_all`]: the permit is the
-/// authority, and it must be of the `Observe` class.
+/// authority, and this form accepts the `Observe` class only (the UDP senders are probes).
 pub fn udp_send(
     socket: &std::net::UdpSocket,
     buf: &[u8],

@@ -78,6 +78,12 @@ pub enum Login {
     PasswordExpired,
     /// The server answered with another status.
     Other(u32),
+    /// The exchange completed but the answer cannot be read as a verdict on the credential.
+    ///
+    /// The case that matters: a server that accepts the first `SESSION_SETUP` without issuing an
+    /// NTLM challenge (anonymous or guest session) never tests the password, so reporting success
+    /// would be a false positive.
+    Inconclusive(String),
     /// The exchange could not be completed.
     Error(String),
 }
@@ -103,6 +109,7 @@ impl Login {
             Self::AccountDisabled => "the account is disabled (STATUS_ACCOUNT_DISABLED)".into(),
             Self::PasswordExpired => "the password is expired (STATUS_PASSWORD_EXPIRED)".into(),
             Self::Other(status) => format!("the server answered status 0x{status:08X}"),
+            Self::Inconclusive(e) => format!("the login was not conclusive: {e}"),
             Self::Error(e) => format!("the login could not be completed: {e}"),
         }
     }
@@ -115,7 +122,7 @@ impl Login {
             Self::AccountDisabled => Some(0xC000_0072),
             Self::PasswordExpired => Some(0xC000_0071),
             Self::Other(status) => Some(*status),
-            Self::Error(_) => None,
+            Self::Inconclusive(_) | Self::Error(_) => None,
         }
     }
 }
@@ -154,12 +161,24 @@ fn spnego_type3(type3: &[u8]) -> Vec<u8> {
     der(0xa1, &der(0x30, &[supported, response].concat()))
 }
 
+/// The flags a Type 3 carries: the ones the Type 1 negotiated, minus `NEGOTIATE_KEY_EXCH`.
+///
+/// `NEGOTIATE_KEY_EXCH` promises an encrypted exported session key in the Type 3; this
+/// implementation authenticates only and never uses the session, so it clears the flag instead of
+/// sending a zero-length key that a real server rejects. 0xE208_8205 is the negotiated set
+/// (Unicode, request target, NTLM, always sign, extended session security, target info, version,
+/// 128-bit, key exchange, 56-bit); clearing 0x4000_0000 leaves 0xA208_8205.
+pub const TYPE3_FLAGS: u32 = 0xE208_8205 & !0x4000_0000;
+
 /// Builds the NTLM `AUTHENTICATE_MESSAGE` (Type 3).
 ///
-/// Layout follows MS-NLMP 2.2.1.3: the seven `SecBuffer`s, then the payload (domain, user,
+/// Layout follows MS-NLMP 2.2.1.3: the six `SecBuffer`s, then the payload (domain, user,
 /// workstation, LM response, NT response). The version block is included because the Type 1 this
 /// program sends sets `NEGOTIATE_VERSION`; the MIC is omitted, which is allowed because the Type 1
 /// does not request `MIC_PRESENT` in its AV pairs.
+///
+/// `domain` is upper-cased once and the same string is both hashed into the NTLMv2 response and
+/// sent on the wire, so the server computes the response from the domain it received.
 pub fn type3(
     user: &str,
     domain: &str,
@@ -168,15 +187,38 @@ pub fn type3(
     client_challenge: [u8; 8],
     timestamp: u64,
 ) -> Vec<u8> {
-    let (_proof, nt_response) = crate::auth::ntlm::v2_response(
+    type3_with(
         user,
         domain,
+        password,
+        server_challenge,
+        client_challenge,
+        timestamp,
+        &[],
+    )
+}
+
+/// [`type3`] with the server's `TargetInfo` AV pairs echoed into the NTLMv2 blob.
+pub fn type3_with(
+    user: &str,
+    domain: &str,
+    password: &Secret,
+    server_challenge: [u8; 8],
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    target_info: &[u8],
+) -> Vec<u8> {
+    let domain = domain.to_uppercase();
+    let (_proof, nt_response) = crate::auth::ntlm::v2_response_with(
+        user,
+        &domain,
         password.expose_str(),
         server_challenge,
         client_challenge,
         timestamp,
+        target_info,
     );
-    let domain_bytes = crate::auth::ntlm::utf16le(&domain.to_uppercase());
+    let domain_bytes = crate::auth::ntlm::utf16le(&domain);
     let user_bytes = crate::auth::ntlm::utf16le(user);
     let workstation = crate::auth::ntlm::utf16le("NETWORKSCOPE");
     let lm_response = [0u8; 24];
@@ -202,10 +244,9 @@ pub fn type3(
     m.extend(field(domain_bytes.len(), domain_at));
     m.extend(field(user_bytes.len(), user_at));
     m.extend(field(workstation.len(), workstation_at));
-    m.extend(field(0, 0)); // no session key
-    // The flags the Type 1 negotiated: Unicode, request target, NTLM, always sign, extended
-    // session security, version, 128-bit, key exchange, 56-bit.
-    m.extend(0xE208_8205u32.to_le_bytes());
+    m.extend(field(0, 0)); // no session key: NEGOTIATE_KEY_EXCH is clear
+    // The negotiated flags, without key exchange: authentication only, no session key is sent.
+    m.extend(TYPE3_FLAGS.to_le_bytes());
     m.extend([0u8; 8]); // version, zeroed as the Type 1 sent it
     debug_assert_eq!(m.len(), HEADER);
     m.extend(domain_bytes);
@@ -222,6 +263,15 @@ pub fn type3(
 /// by its signature rather than by walking SPNEGO, which keeps this independent of how a particular
 /// server nests its tokens.
 pub fn parse_challenge(reply: &[u8]) -> Option<[u8; 8]> {
+    parse_challenge_full(reply).map(|(challenge, _)| challenge)
+}
+
+/// The server challenge and the `TargetInfo` AV pairs from a challenge message.
+///
+/// The AV pairs are what NTLMv2 hashes into the blob; a response built without them only verifies
+/// against a server that also sent none. `None` for the target info (an empty `Vec`) is a valid
+/// server that sent no pairs.
+pub fn parse_challenge_full(reply: &[u8]) -> Option<([u8; 8], Vec<u8>)> {
     let at = reply.windows(8).position(|w| w == b"NTLMSSP\0")?;
     // message type must be 2 (challenge)
     let kind = reply.get(at + 8..at + 12)?;
@@ -229,7 +279,21 @@ pub fn parse_challenge(reply: &[u8]) -> Option<[u8; 8]> {
         return None;
     }
     let challenge = reply.get(at + 24..at + 32)?;
-    challenge.try_into().ok()
+    let challenge: [u8; 8] = challenge.try_into().ok()?;
+    // TargetInfo: len(u16) maxlen(u16) offset(u32), relative to the start of the NTLM message.
+    let target_info = (|| {
+        let len = usize::from(u16::from_le_bytes(
+            reply.get(at + 40..at + 42)?.try_into().ok()?,
+        ));
+        let offset = u32::from_le_bytes(reply.get(at + 44..at + 48)?.try_into().ok()?) as usize;
+        if len == 0 {
+            return Some(vec![]);
+        }
+        let start = at.checked_add(offset)?;
+        let end = start.checked_add(len)?;
+        reply.get(start..end).map(<[u8]>::to_vec)
+    })();
+    Some((challenge, target_info.unwrap_or_default()))
 }
 
 /// The SMB2 status in a reply frame (after the 4-byte NetBIOS length).
@@ -326,27 +390,45 @@ pub async fn login(
         Ok(frame) => frame,
         Err(e) => return Login::Error(e),
     };
-    let status = reply_status(&challenge_reply).unwrap_or(0);
+    let Some(status) = reply_status(&challenge_reply) else {
+        return Login::Error("the server's first session setup reply had no SMB2 header".into());
+    };
     if status != STATUS_MORE_PROCESSING_REQUIRED {
-        // Some servers reject the first blob outright (no NTLM, signing required, ...).
-        return from_status(status);
+        // A status of 0 here means the server accepted the session setup without ever issuing an
+        // NTLM challenge (an anonymous or guest session). The credential was not tested, so this is
+        // inconclusive, never a success. Any other status is a refusal the normal mapping names.
+        return if status == 0 {
+            Login::Inconclusive(
+                "the server accepted the session setup without an NTLM challenge, so the credential \
+                 was not tested (anonymous or guest session)"
+                    .into(),
+            )
+        } else {
+            from_status(status)
+        };
     }
-    let Some(server_challenge) = parse_challenge(&challenge_reply) else {
+    let Some((server_challenge, target_info)) = parse_challenge_full(&challenge_reply) else {
         return Login::Error("the server's challenge did not contain an NTLM message".into());
     };
     let session_id = reply_session_id(&challenge_reply);
     // 3. SESSION_SETUP with the NTLM Type 3.
     let client_challenge = crate::auth::ntlm::client_challenge();
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let type3 = type3(
+    // NTLMv2 puts a Windows FILETIME in the blob, not Unix nanoseconds. When the server sent its
+    // own `MsvAvTimestamp`, echoing it keeps the response inside the server's clock-skew window.
+    let timestamp = crate::auth::ntlm::server_timestamp(&target_info).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(crate::auth::ntlm::filetime)
+            .unwrap_or(0)
+    });
+    let type3 = type3_with(
         user,
         domain,
         password,
         server_challenge,
         client_challenge,
         timestamp,
+        &target_info,
     );
     let request = session_setup(&spnego_type3(&type3), session_id, 2);
     if let Err(e) = send(&mut stream, &request, limit, permit).await {
@@ -402,7 +484,7 @@ pub const fn class() -> crate::policy::Hazard {
 mod tests {
     use super::*;
     use crate::authority::{Cx, Lease};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn permit<'a>(cx: &'a mut Cx<'_>) -> Permit<'a, crate::authority::Elicit> {
@@ -471,6 +553,107 @@ mod tests {
         assert_eq!(parse_challenge(b"no ntlm here"), None);
     }
 
+    /// Reads a `SecBuffer` field (length, offset) out of a Type 3.
+    fn sec_buffer(type3: &[u8], at: usize) -> (usize, usize) {
+        let len = u16::from_le_bytes(type3[at..at + 2].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(type3[at + 4..at + 8].try_into().unwrap()) as usize;
+        (len, offset)
+    }
+
+    #[test]
+    fn a_type3_never_claims_key_exchange_without_sending_a_key() {
+        let type3 = type3(
+            "alice",
+            "CORP",
+            &Secret::new("Password123"),
+            [0x11; 8],
+            [0x22; 8],
+            0,
+        );
+        let flags = u32::from_le_bytes(type3[60..64].try_into().unwrap());
+        assert_eq!(flags, TYPE3_FLAGS);
+        assert_eq!(
+            flags & 0x4000_0000,
+            0,
+            "NEGOTIATE_KEY_EXCH must be clear when no exported session key is sent"
+        );
+        let (key_len, _key_at) = sec_buffer(&type3, 52);
+        assert_eq!(key_len, 0, "no session key when key exchange is off");
+    }
+
+    #[test]
+    fn the_domain_on_the_wire_is_the_domain_in_the_hash() {
+        // The wire upper-cases the domain; the hash must use the same string, or a real server
+        // computes a different NTLMv2 hash and rejects a correct password.
+        let type3 = type3(
+            "alice",
+            "corp.local",
+            &Secret::new("Password123"),
+            [0x11; 8],
+            [0x22; 8],
+            0,
+        );
+        let (domain_len, domain_at) = sec_buffer(&type3, 28);
+        let wire_domain = String::from_utf16(
+            &type3[domain_at..domain_at + domain_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(wire_domain, "CORP.LOCAL");
+        let (nt_len, nt_at) = sec_buffer(&type3, 20);
+        let response = &type3[nt_at..nt_at + nt_len];
+        let mut input = vec![0x11; 8];
+        input.extend_from_slice(&response[16..]);
+        // Only the upper-cased domain verifies the proof; the lower-case form does not.
+        assert_eq!(
+            crate::auth::ntlm::hmac_md5(
+                &crate::auth::ntlm::v2_hash("alice", &wire_domain, "Password123"),
+                &input
+            )
+            .as_slice(),
+            &response[..16]
+        );
+        assert_ne!(
+            crate::auth::ntlm::hmac_md5(
+                &crate::auth::ntlm::v2_hash("alice", "corp.local", "Password123"),
+                &input
+            )
+            .as_slice(),
+            &response[..16]
+        );
+    }
+
+    #[test]
+    fn the_type3_blob_carries_a_windows_filetime() {
+        let timestamp = 133_444_736_001_234_567u64;
+        let type3 = type3(
+            "alice",
+            "CORP",
+            &Secret::new("Password123"),
+            [0x11; 8],
+            [0x22; 8],
+            timestamp,
+        );
+        let (nt_len, nt_at) = sec_buffer(&type3, 20);
+        let response = &type3[nt_at..nt_at + nt_len];
+        // The blob is at response[16]: 8 bytes version/reserved, then the timestamp.
+        assert_eq!(
+            u64::from_le_bytes(response[24..32].try_into().unwrap()),
+            timestamp
+        );
+        // A Unix nanosecond reading (the old bug) would not fit the same field.
+        let unix_nanos = 1_700_000_000u64 * 1_000_000_000;
+        assert_ne!(unix_nanos, timestamp);
+        assert_ne!(
+            u64::from_le_bytes(response[24..32].try_into().unwrap()),
+            unix_nanos
+        );
+    }
+
     #[test]
     fn statuses_map_to_the_answers_that_matter() {
         assert_eq!(from_status(0), Login::Success);
@@ -482,6 +665,8 @@ mod tests {
         assert!(Login::AccountLocked.describe().contains("locked out"));
         assert!(Login::LogonFailure.is_conclusive());
         assert!(!Login::Error("x".into()).is_conclusive());
+        assert!(!Login::Inconclusive("x".into()).is_conclusive());
+        assert_eq!(Login::Inconclusive("x".into()).status(), None);
         assert_eq!(Login::AccountLocked.status(), Some(0xC000_0234));
     }
 
@@ -518,7 +703,10 @@ mod tests {
                 return;
             }
             let server_challenge = [0x5Au8; 8];
-            let _ = socket.write_all(&challenge_frame(server_challenge)).await;
+            let target_info = netbios_av_pairs("CORP");
+            let _ = socket
+                .write_all(&challenge_frame(server_challenge, &target_info))
+                .await;
             // SESSION_SETUP 2 -> verify and answer
             if socket.read_exact(&mut length).await.is_err() {
                 return;
@@ -528,7 +716,7 @@ mod tests {
             if socket.read_exact(&mut body).await.is_err() {
                 return;
             }
-            let verified = verify_type3(&body, server_challenge, expected);
+            let verified = verify_type3(&body, server_challenge, &target_info, expected);
             let _ = socket
                 .write_all(&reply_frame(if verified { status } else { 0xC000_006D }, 1))
                 .await;
@@ -555,13 +743,44 @@ mod tests {
         frame
     }
 
-    fn challenge_frame(server_challenge: [u8; 8]) -> Vec<u8> {
+    /// A NetBIOS-domain AV pair (`MsvAvNbDomainName`, id 2) followed by `MsvAvEOL`.
+    fn netbios_av_pairs(domain: &str) -> Vec<u8> {
+        let name = crate::auth::ntlm::utf16le(domain);
+        let mut out = Vec::with_capacity(name.len() + 8);
+        out.extend(2u16.to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(name);
+        out.extend([0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn the_challenges_target_info_is_read_back() {
+        let av = netbios_av_pairs("CORP");
+        let frame = challenge_frame([0xAB; 8], &av);
+        let (challenge, info) = parse_challenge_full(&frame).expect("a challenge");
+        assert_eq!(challenge, [0xAB; 8]);
+        assert_eq!(info, av, "the AV pairs are where the descriptor says");
+        // The old entry point still returns just the challenge.
+        assert_eq!(parse_challenge(&frame), Some([0xAB; 8]));
+        // A challenge without target info yields an empty list, not an error.
+        let (_, empty) = parse_challenge_full(&challenge_frame([0xCD; 8], &[])).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    fn challenge_frame(server_challenge: [u8; 8], target_info: &[u8]) -> Vec<u8> {
         let mut ntlm = b"NTLMSSP\0".to_vec();
         ntlm.extend(2u32.to_le_bytes());
-        ntlm.extend([0u8; 8]);
-        ntlm.extend(0xE208_8205u32.to_le_bytes());
-        ntlm.extend(server_challenge);
-        ntlm.extend([0u8; 16]);
+        ntlm.extend([0u8; 8]); // TargetName fields: none
+        ntlm.extend(0xE208_8205u32.to_le_bytes()); // NegotiateFlags
+        ntlm.extend(server_challenge); // 24..32
+        ntlm.extend([0u8; 8]); // 32..40 reserved
+        // 40..48: TargetInfo fields; the AV pairs follow the fixed 56-byte message.
+        ntlm.extend((target_info.len() as u16).to_le_bytes());
+        ntlm.extend((target_info.len() as u16).to_le_bytes());
+        ntlm.extend(56u32.to_le_bytes());
+        ntlm.extend([0u8; 8]); // 48..56 Version
+        ntlm.extend(target_info);
         let mut message = vec![0xFE, b'S', b'M', b'B'];
         message.extend(64u16.to_le_bytes());
         message.extend([0u8; 2]);
@@ -591,6 +810,7 @@ mod tests {
     fn verify_type3(
         frame: &[u8],
         server_challenge: [u8; 8],
+        target_info: &[u8],
         (user, domain, password): (&str, &str, &str),
     ) -> bool {
         let body = &frame[4..];
@@ -613,10 +833,102 @@ mod tests {
             return false;
         }
         let response = &type3[nt_at..nt_at + nt_len];
+        // The blob must echo the server's AV pairs (blob offset 28, after the 16-byte proof).
+        if !target_info.is_empty() && !response[44..].starts_with(target_info) {
+            return false;
+        }
         let v2 = crate::auth::ntlm::v2_hash(user, domain, password);
         let mut input = server_challenge.to_vec();
         input.extend_from_slice(&response[16..]);
         crate::auth::ntlm::hmac_md5(&v2, &input).as_slice() == &response[..16]
+    }
+
+    /// Reads one NetBIOS-framed SMB2 message, for the mocks that only answer.
+    async fn read_one(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut length = [0u8; 4];
+        socket.read_exact(&mut length).await.ok()?;
+        let len = u32::from_be_bytes([0, length[1], length[2], length[3]]) as usize;
+        let mut body = vec![0u8; len];
+        socket.read_exact(&mut body).await.ok()?;
+        Some(body)
+    }
+
+    /// A mock that answers NEGOTIATE, then the first SESSION_SETUP with `first`, and reads one more
+    /// message and answers it when `last` is given.
+    async fn server_with_replies(first: Vec<u8>, last: Option<Vec<u8>>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            if read_one(&mut socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(&reply_frame(0, 0)).await;
+            if read_one(&mut socket).await.is_none() {
+                return;
+            }
+            let _ = socket.write_all(&first).await;
+            if let Some(last) = last
+                && read_one(&mut socket).await.is_some()
+            {
+                let _ = socket.write_all(&last).await;
+            }
+        });
+        addr
+    }
+
+    /// Logs in against `addr` with a test lease, for the mock-server tests.
+    async fn login_to(addr: std::net::SocketAddr, password: &str) -> Login {
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+        };
+        let gate = Gate::unlimited();
+        let mut cx = Cx::new(&gate, Lease::explicit(Technique::SmbLogin));
+        login(
+            &target,
+            "alice",
+            "CORP",
+            &Secret::new(password),
+            Duration::from_secs(5),
+            &gate,
+            &permit(&mut cx),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_zero_status_on_the_first_reply_is_not_a_valid_credential() {
+        // Some servers accept the first SESSION_SETUP without an NTLM challenge (an anonymous or
+        // guest session). Status 0 there says nothing about the password.
+        let addr = server_with_replies(reply_frame(0, 0), None).await;
+        let login = login_to(addr, "Password123").await;
+        assert_ne!(login, Login::Success, "{login:?}");
+        assert!(!login.is_conclusive(), "{login:?}");
+        assert!(matches!(login, Login::Inconclusive(_)), "{login:?}");
+        assert!(login.describe().contains("not tested"), "{login:?}");
+    }
+
+    #[tokio::test]
+    async fn a_first_reply_without_a_header_is_an_error_not_a_success() {
+        let addr = server_with_replies(vec![0, 0, 0, 4, 0, 0, 0, 0], None).await;
+        let login = login_to(addr, "Password123").await;
+        assert!(matches!(login, Login::Error(_)), "{login:?}");
+        assert!(!login.is_conclusive(), "{login:?}");
+    }
+
+    #[tokio::test]
+    async fn a_final_reply_without_a_header_is_an_error() {
+        let addr = server_with_replies(
+            challenge_frame([0x5A; 8], &netbios_av_pairs("CORP")),
+            Some(vec![0, 0, 0, 4, 0, 0, 0, 0]),
+        )
+        .await;
+        let login = login_to(addr, "Password123").await;
+        assert!(matches!(login, Login::Error(_)), "{login:?}");
+        assert!(!login.is_conclusive(), "{login:?}");
     }
 
     #[tokio::test]

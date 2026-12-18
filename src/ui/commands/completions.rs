@@ -12,7 +12,7 @@ use crate::ui::{
 };
 
 /// Options that take a file name (completed with file names).
-const FILE_VALUES: [&str; 20] = [
+const FILE_VALUES: [&str; 26] = [
     "output",
     "db",
     "pcap",
@@ -33,6 +33,12 @@ const FILE_VALUES: [&str; 20] = [
     "sboms",
     "vex",
     "on-alert",
+    "creds",
+    "user-file",
+    "vault",
+    "verify-capture",
+    "pack",
+    "verify-pack",
 ];
 /// Every value a `--format` of some command accepts (each command takes its own subset).
 const FORMATS: &str = "json csv html nmap md jsonl cyclonedx lines text ascii dot tsv compliance-iec62443 compliance-nis2 compliance-cis compliance-iec62443-csv compliance-nis2-csv compliance-cis-csv netbox netbox-devices snipeit splunk elastic servicenow";

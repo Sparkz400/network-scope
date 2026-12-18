@@ -116,7 +116,10 @@ impl Decoder {
     pub(crate) fn decode(&mut self, block: &[u8]) -> Result<Vec<Field>, String> {
         let mut at = 0;
         let mut out = Vec::new();
-        let mut first = true;
+        // A table size update is only valid before the first field, and RFC 7541 Section 4.2 lets
+        // the encoder send two in a row (a shrink and the new size) — but not a third.
+        let mut fields_seen = false;
+        let mut size_updates = 0usize;
         while at < block.len() {
             let byte = block[at];
             if byte & 0x80 != 0 {
@@ -127,6 +130,7 @@ impl Decoder {
                     return Err("an indexed header field with index 0".into());
                 }
                 out.push(self.lookup(index)?);
+                fields_seen = true;
             } else if byte & 0x40 != 0 {
                 // Literal with incremental indexing.
                 let (index, next) = integer(block, at, 6)?;
@@ -134,10 +138,16 @@ impl Decoder {
                 let field = self.literal(block, &mut at, index)?;
                 self.insert(field.clone());
                 out.push(field);
+                fields_seen = true;
             } else if byte & 0x20 != 0 {
-                // Dynamic table size update: only at the start, never above what we allowed.
-                if !first {
+                // Dynamic table size update: only before the first field, at most twice, and never
+                // above what we allowed.
+                if fields_seen {
                     return Err("a table size update after the first field".into());
+                }
+                size_updates += 1;
+                if size_updates > 2 {
+                    return Err("more than two table size updates before the first field".into());
                 }
                 let (size, next) = integer(block, at, 5)?;
                 at = next;
@@ -154,8 +164,8 @@ impl Decoder {
                 let (index, next) = integer(block, at, 4)?;
                 at = next;
                 out.push(self.literal(block, &mut at, index)?);
+                fields_seen = true;
             }
-            first = false;
         }
         Ok(out)
     }
@@ -380,6 +390,18 @@ mod tests {
         assert!(decoder.decode(&[0x82, 0x20]).is_err());
         // 0x3f 0xe1 0x1f: a size of 4096 + ... above the allowed 4096.
         assert!(decoder.decode(&[0x3f, 0xe2, 0x1f]).is_err());
+    }
+
+    #[test]
+    fn two_leading_table_size_updates_are_allowed_but_a_third_is_not() {
+        // RFC 7541 Section 4.2: a shrink followed by the new size is legal before the first field.
+        let mut decoder = Decoder::default();
+        // 0x20 -> size 0; 0x3f 0x61 -> size 128; 0x88 -> indexed `:status: 200`.
+        let fields = decoder.decode(&[0x20, 0x3f, 0x61, 0x88]).unwrap();
+        assert_eq!(fields, vec![(":status".to_string(), "200".to_string())]);
+        // A third update at the start of a block is a protocol error.
+        let mut decoder = Decoder::default();
+        assert!(decoder.decode(&[0x20, 0x20, 0x20, 0x88]).is_err());
     }
 
     #[test]

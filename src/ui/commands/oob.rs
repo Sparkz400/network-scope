@@ -26,11 +26,10 @@ fn url(ctx: &mut Ctx) -> Result<(), String> {
         .opts
         .get("payload")
         .ok_or("oob url needs --payload ID (the label that should come back with the hit)")?;
-    let token = ctx
-        .opts
-        .get("token")
-        .cloned()
-        .unwrap_or_else(oob::new_token);
+    let token = match ctx.opts.get("token") {
+        Some(token) => token.clone(),
+        None => oob::new_token()?,
+    };
     let bind: IpAddr = match ctx.opts.get("bind") {
         Some(text) => text
             .parse()
@@ -69,7 +68,7 @@ fn listen(ctx: &mut Ctx) -> Result<(), String> {
     let mut config = Config::new(
         number(&ctx.opts, "port", 8080u16)?,
         number(&ctx.opts, "seconds", 30u64)?,
-    );
+    )?;
     config.bind = bind;
     config.max_hits = number(&ctx.opts, "max-hits", 50usize)?.clamp(1, 10_000);
     config.seconds = config.seconds.clamp(1, 3600);
@@ -93,6 +92,17 @@ fn listen(ctx: &mut Ctx) -> Result<(), String> {
              --allow-non-loopback if that is intended",
             config.bind
         ));
+    }
+    // The policy's out-of-band dial is the operator's standing answer; a listener that ignores it
+    // would be a hole in exactly the plane this flag belongs to. The URL helper is not gated:
+    // printing a callback URL sends nothing.
+    let effective = crate::ui::args::policy_from_options(&ctx.opts)?.resolve();
+    if !effective.oob {
+        return Err(
+            "The out-of-band listener is disabled by the current policy. Enable it with --oob \
+             (or run under --policy lab or --policy yolo)"
+                .into(),
+        );
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -146,6 +156,7 @@ mod tests {
         run(&args(&[
             "oob",
             "listen",
+            "--oob",
             "--port",
             "0",
             "--seconds",
@@ -158,7 +169,29 @@ mod tests {
         assert!(text.contains("Out-of-band listener on token"), "{text}");
         assert!(text.contains("nothing called back"), "{text}");
         assert!(text.contains("callbacks: http://127.0.0.1:"), "{text}");
+        // The generated token is 128 bits; the report carries it so a payload can use it.
+        let token = text.lines().next().unwrap().rsplit(' ').next().unwrap();
+        assert_eq!(token.len(), 32, "{text}");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_listener_refuses_without_the_policy_dial() {
+        // The default policy has the out-of-band plane off, so the listener never binds.
+        let err = run(&args(&["oob", "listen", "--port", "0", "--seconds", "1"])).unwrap_err();
+        assert!(err.contains("--oob"), "{err}");
+        let err = run(&args(&[
+            "oob",
+            "listen",
+            "--no-oob",
+            "--port",
+            "0",
+            "--seconds",
+            "1",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--oob"), "{err}");
     }
 
     #[test]

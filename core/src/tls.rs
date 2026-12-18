@@ -519,11 +519,11 @@ async fn hello(
     suites: &[u16],
     limit: Duration,
     permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    gate: &Gate,
 ) -> Result<Reply, String> {
-    let mut stream = timeout(limit, TcpStream::connect((ip, port)))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+    let Some(mut stream) = crate::core::tcp_connect(ip, port, limit, gate).await else {
+        return Err("connect timed out".to_string());
+    };
     crate::wire::write_all(
         &mut stream,
         &client_hello(version, suites, random32()),
@@ -707,8 +707,9 @@ async fn hello13(
     suites: &[u16],
     limit: Duration,
     permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    gate: &Gate,
 ) -> First {
-    let Ok(Ok(mut stream)) = timeout(limit, TcpStream::connect((ip, port))).await else {
+    let Some(mut stream) = crate::core::tcp_connect(ip, port, limit, gate).await else {
         return First::Other;
     };
     let frame = client_hello13(suites, random32(), random32(), x25519_share());
@@ -761,7 +762,7 @@ pub async fn enumerate13(
         else {
             return (chosen, !exhausted, ja3s);
         };
-        match hello13(ip, port, &offered, limit, &permit).await {
+        match hello13(ip, port, &offered, limit, &permit, gate).await {
             First::Hello(h)
                 if h.selected_version == Some(0x0304) && offered.contains(&h.cipher) =>
             {
@@ -852,7 +853,7 @@ pub async fn enumerate(
                 else {
                     return None;
                 };
-                match hello(ip, port, version, &suites, limit, &permit).await {
+                match hello(ip, port, version, &suites, limit, &permit, gate).await {
                     Ok(Reply::Accepted {
                         version: v,
                         cipher,

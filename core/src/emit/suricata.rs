@@ -10,7 +10,7 @@
 //! rules. Before publishing a pack, check the local ruleset's allocation policy: a sid that
 //! collides with a feed's is silently shadowed, so the range is documented here and in
 //! `docs/src/detection-pack.md`.
-use super::{Emission, Transport, profile::SensorProfile};
+use super::{Emission, NameTarget, Transport, name_for, profile::SensorProfile};
 
 /// First sid of the range Network Scope allocates from.
 pub const SID_BASE: u32 = 1_900_000;
@@ -83,9 +83,11 @@ pub fn rule(emission: &Emission, sid: u32, profile: &SensorProfile) -> String {
             .collect::<Vec<_>>()
             .join(",")
     };
+    // The probe name is user input from a probe file: the shared sanitizer flattens it to one
+    // printable line and escapes what a `msg` string treats specially.
     let msg = format!(
         "Network Scope probe {}",
-        emission.probe.replace(['"', '\\', ';'], "_")
+        name_for(&emission.probe, NameTarget::Suricata)
     );
     let mut opts = vec![format!("msg:\"{msg}\"")];
     if emission.transport == Transport::Tcp {

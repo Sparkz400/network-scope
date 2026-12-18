@@ -81,9 +81,20 @@ impl Template {
             && self.ra_signatures == 0
             && self.authorised_signatures == 0
     }
-    /// **ESC2 candidate**: client auth (or any purpose) without the ESC1 name flag.
+    /// **ESC2 candidate**: any-purpose EKU *or* no EKU at all, and no manager approval and no
+    /// authorised signatures.
+    ///
+    /// ESC2 is not ESC1: the enrollee does not have to supply the subject. What makes the template
+    /// dangerous is that a certificate from it is usable for anything (any purpose, or the "no EKU
+    /// means everything" Windows behaviour), so it can authenticate as its holder. Manager approval
+    /// and an authorised signature each put a human between the request and the certificate, so
+    /// either one removes the candidate.
     pub fn esc2_candidate(&self) -> bool {
-        !self.esc1() && self.client_auth() && self.ekus.iter().any(|e| e == EKU_ANY)
+        let any_purpose_or_absent = self.ekus.is_empty() || self.ekus.iter().any(|e| e == EKU_ANY);
+        any_purpose_or_absent
+            && !self.requires_approval()
+            && self.ra_signatures == 0
+            && self.authorised_signatures == 0
     }
     /// **ESC3 candidate**: the template is a certificate request agent.
     pub fn esc3_candidate(&self) -> bool {
@@ -100,8 +111,8 @@ impl Template {
         }
         if self.esc2_candidate() {
             out.push(
-                "ESC2 candidate: any-purpose EKU — the certificate is usable for anything, including \
-                 client authentication",
+                "ESC2 candidate: any-purpose or absent EKU, no approval and no authorised signature \
+                 — the certificate is usable for anything, including client authentication",
             );
         }
         if self.esc3_candidate() {
@@ -468,6 +479,33 @@ mod tests {
         let agent = template("Agent", 0, 0, &[EKU_CERT_REQUEST_AGENT]);
         assert!(agent.esc3_candidate());
         assert!(agent.findings().iter().any(|f| f.starts_with("ESC3")));
+        // Client authentication alone is not ESC2.
+        let client = template("User", 0, 0, &[EKU_CLIENT_AUTH]);
+        assert!(!client.esc2_candidate());
+    }
+
+    #[test]
+    fn esc2_requires_no_approval_and_no_authorised_signature() {
+        // (a) Any purpose with manager approval is not a candidate.
+        let approved = template("Any", 0, PEND_ALL_REQUESTS, &[EKU_ANY]);
+        assert!(!approved.esc2_candidate(), "{approved:?}");
+        assert!(!approved.findings().iter().any(|f| f.starts_with("ESC2")));
+
+        // (b) An absent EKU with no approval is a candidate.
+        let absent = template("NoEku", 0, 0, &[]);
+        assert!(absent.esc2_candidate(), "{absent:?}");
+        assert!(absent.findings().iter().any(|f| f.starts_with("ESC2")));
+        // The same template with approval is not.
+        let absent_approved = template("NoEku", 0, PEND_ALL_REQUESTS, &[]);
+        assert!(!absent_approved.esc2_candidate());
+
+        // (c) Any purpose with an authorised signature is not a candidate.
+        let mut signed = template("Any", 0, 0, &[EKU_ANY]);
+        signed.ra_signatures = 1;
+        assert!(!signed.esc2_candidate(), "{signed:?}");
+        let mut signed = template("Any", 0, 0, &[EKU_ANY]);
+        signed.authorised_signatures = 1;
+        assert!(!signed.esc2_candidate(), "{signed:?}");
     }
 
     #[test]

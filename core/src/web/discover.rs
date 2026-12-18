@@ -103,14 +103,28 @@ impl Discovery {
         for finding in &self.findings {
             out.push_str(&format!(
                 "  [{}] {}\n    {}\n    proves: {}\n    does not prove: {}\n",
-                finding.kind, finding.url, finding.detail, finding.proves, finding.does_not_prove
+                shown(&finding.kind, 32),
+                shown(&finding.url, 400),
+                shown(&finding.detail, 400),
+                shown(&finding.proves, 400),
+                shown(&finding.does_not_prove, 400)
             ));
         }
         for note in &self.notes {
-            out.push_str(&format!("\nnote: {note}\n"));
+            out.push_str(&format!("\nnote: {}\n", shown(note, 400)));
         }
         out
     }
+}
+
+/// One value for the text report: capped, then escaped. The findings quote what a server sent back
+/// (a `Location`, an `Allow`, a reflected value), so they are device text; JSON keeps the raw value.
+fn shown(raw: &str, max: usize) -> String {
+    let mut out: String = raw.chars().take(max).collect();
+    if raw.chars().count() > max {
+        out.push('…');
+    }
+    crate::text::escape(&out)
 }
 
 /// The security headers a browser relies on, with what each absence means.
@@ -144,6 +158,19 @@ pub fn missing_headers(response: &Response) -> Vec<(&'static str, &'static str)>
         .filter(|(name, _)| response.header(name).is_none())
         .copied()
         .collect()
+}
+
+/// The headers worth reporting as absent for *this* response.
+///
+/// `Strict-Transport-Security` is a TLS instruction: a browser ignores it on a plain-HTTP response,
+/// so its absence there is not an observation at all. Over TLS it is the header that decides whether
+/// the *next* visit can be downgraded, so its absence is exactly what this pass should report.
+pub fn reported_missing_headers(response: &Response) -> Vec<(&'static str, &'static str)> {
+    let mut missing = missing_headers(response);
+    if !response.tls {
+        missing.retain(|(name, _)| *name != "strict-transport-security");
+    }
+    missing
 }
 
 /// How a token came back in a body.
@@ -286,16 +313,8 @@ pub async fn run(
             .map(|t| t.to_ascii_lowercase().contains("html"))
             .unwrap_or(false)
             || response.body.starts_with(b"<!DOCTYPE html");
-        if response.tls {
-            // HSTS is meaningful only on a TLS response.
-            let missing: Vec<(&str, &str)> = missing_headers(&response)
-                .into_iter()
-                .filter(|(name, _)| *name != "strict-transport-security")
-                .collect();
-            header_findings(&mut discovery, url, &missing);
-        } else {
-            header_findings(&mut discovery, url, &missing_headers(&response));
-        }
+        // HSTS is meaningful only on a TLS response; `reported_missing_headers` draws that line.
+        header_findings(&mut discovery, url, &reported_missing_headers(&response));
         if is_html {
             let body = String::from_utf8_lossy(&response.body).to_string();
             let title = title_of(&body);
@@ -568,6 +587,63 @@ mod tests {
             "<html></html>",
         );
         assert!(missing_headers(&hardened).is_empty());
+    }
+
+    #[test]
+    fn hsts_is_reported_only_when_the_response_came_over_tls() {
+        // Over TLS, a missing HSTS header is an observation: nothing tells the browser to stay on
+        // HTTPS for the next visit.
+        let mut tls = response(&[], "<html></html>");
+        tls.tls = true;
+        let names: Vec<&str> = reported_missing_headers(&tls)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(names.contains(&"strict-transport-security"), "{names:?}");
+        // Over plain HTTP it cannot be set, so it is never reported.
+        let plain = response(&[], "<html></html>");
+        assert!(!plain.tls);
+        let names: Vec<&str> = reported_missing_headers(&plain)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(
+            !names.contains(&"strict-transport-security"),
+            "HSTS must not be reported for a plain-HTTP response: {names:?}"
+        );
+        // The other headers are still reported on both.
+        assert!(names.contains(&"content-security-policy"), "{names:?}");
+    }
+
+    #[test]
+    fn the_text_report_escapes_what_the_server_wrote() {
+        let discovery = Discovery {
+            start: "http://app.example/".into(),
+            pages: 1,
+            findings: vec![Finding {
+                url: "http://app.example/?q=x".into(),
+                kind: "open-redirect".into(),
+                detail: "`q` reached `Location: //evil.example/\u{1b}[31m\nX-Fake: yes`".into(),
+                proves: "p".into(),
+                does_not_prove: "d".into(),
+            }],
+            probes: 1,
+            notes: vec!["a note with \u{1b}[2J and a line\nInjected: yes".into()],
+        };
+        let text = discovery.text();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("X-Fake")),
+            "a server value forged a report line: {text:?}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("Injected")),
+            "a note forged a report line: {text:?}"
+        );
     }
 
     #[test]

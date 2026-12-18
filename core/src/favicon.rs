@@ -28,7 +28,6 @@ use crate::{core::Gate, pivot, scan::Host, sendlog::PacketKind};
 use std::{net::IpAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
-    net::TcpStream,
     time::timeout,
 };
 
@@ -95,7 +94,7 @@ pub enum Fetched {
 /// Asks one web port for `/favicon.ico` (one request through the rate gate).
 pub async fn fetch(ip: IpAddr, port: u16, secure: bool, limit: Duration, gate: &Gate) -> Fetched {
     gate.wait_for(PacketKind::HttpRequest, DETAIL).await;
-    let Ok(Ok(tcp)) = timeout(limit, TcpStream::connect((ip, port))).await else {
+    let Some(tcp) = crate::core::tcp_connect(ip, port, limit, gate).await else {
         return Fetched::Failed;
     };
     let request = crate::service::http_request_for("/favicon.ico", ip, port);

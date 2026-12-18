@@ -58,13 +58,19 @@ impl Url {
         };
         // Drop the fragment: it never reaches the server.
         let rest = rest.split('#').next().unwrap_or(rest);
-        let (authority, path_and_query) = match rest.find('/') {
+        // The authority ends at the first `/`, `?` (or `#`, already dropped). `http://host?x=1` has
+        // no path at all, and its query must not be read as part of the host.
+        let split = rest.find(['/', '?']);
+        let (authority, path_and_query) = match split {
             Some(at) => (&rest[..at], &rest[at..]),
-            None => (rest, "/"),
+            None => (rest, ""),
         };
         if authority.is_empty() {
             return Err(format!("{text} has no host"));
         }
+        // A CR/LF (or any other control byte, or a space) in the authority is how a URL smuggles a
+        // second header or a second request line; it is refused here and again in `Client::fetch`.
+        reject_unsafe(authority, &format!("the authority of {text}"))?;
         let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
             let Some((host, rest)) = bracketed.split_once(']') else {
                 return Err(format!("{text} has an unterminated IPv6 literal"));
@@ -83,15 +89,21 @@ impl Url {
         if host.is_empty() {
             return Err(format!("{text} has no host"));
         }
+        reject_unsafe(&host, &format!("the host of {text}"))?;
         let (path, query) = match path_and_query.split_once('?') {
             Some((path, query)) => (path.to_string(), query.to_string()),
             None => (path_and_query.to_string(), String::new()),
         };
+        reject_unsafe(&path, &format!("the path of {text}"))?;
+        reject_unsafe(&query, &format!("the query of {text}"))?;
         Ok(Self {
             scheme,
             host,
             port,
-            path: if path.is_empty() { "/".into() } else { path },
+            // Dot segments are resolved here, not only on relative references: otherwise a link
+            // such as `/public/../private/x` would reach the server with its meaning intact while
+            // `robots.txt` prefix matching saw the harmless `/public/...` form.
+            path: normalize_path(&path),
             query,
         })
     }
@@ -115,13 +127,18 @@ impl Url {
         }
         // Drop a fragment from a relative reference.
         let reference = reference.split('#').next().unwrap_or(reference);
+        // A relative reference ends up in the path or the query, so it is held to the same rule as
+        // an absolute URL: no control bytes, no spaces. `Location: /next\nX-Injected: 1` is the
+        // reason this check exists.
+        reject_unsafe(reference, "the redirect reference")?;
         let mut next = self.clone();
         if let Some(rest) = reference.strip_prefix('/') {
             let (path, query) = match rest.split_once('?') {
                 Some((path, query)) => (format!("/{path}"), query.to_string()),
                 None => (format!("/{rest}"), String::new()),
             };
-            next.path = path;
+            // Same normalisation as `parse`: `/public/../private/x` is `/private/x` on the wire.
+            next.path = normalize_path(&path);
             next.query = query;
             return Ok(next);
         }
@@ -166,6 +183,23 @@ impl Url {
     }
 }
 
+/// True for the bytes that cannot appear in a request target or an authority: C0 controls, DEL and
+/// a space. They are how a URL turns into an injected request line or header.
+fn unsafe_char(text: &str) -> Option<char> {
+    text.chars().find(|c| c.is_ascii_control() || *c == ' ')
+}
+
+/// Refuses a URL part that carries a control character or a space.
+fn reject_unsafe(text: &str, what: &str) -> Result<(), String> {
+    match unsafe_char(text) {
+        Some(c) => Err(format!(
+            "{what} contains {c:?}, a control character or a space; refusing to build a request \
+             from it"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn parse_port(text: &str, whole: &str) -> Result<u16, String> {
     let port: u16 = text
         .parse()
@@ -177,11 +211,22 @@ fn parse_port(text: &str, whole: &str) -> Result<u16, String> {
 }
 
 /// Resolves `.` and `..` segments in an absolute path.
-fn normalize_path(path: &str) -> String {
+///
+/// A server percent-decodes the request target before it routes it, so `%2e` and `%2e%2e` are the
+/// same segments as `.` and `..`. Resolving them here means the path the robot rules are matched
+/// against is the path the server would serve — otherwise `/public/%2e%2e/private/x` would slip
+/// past a `Disallow: /private` prefix.
+pub(crate) fn normalize_path(path: &str) -> String {
     let trailing = path.len() > 1 && path.ends_with('/');
     let mut out: Vec<&str> = vec![];
     for segment in path.split('/') {
-        match segment {
+        let lower = segment.to_ascii_lowercase();
+        let decoded = match lower.as_str() {
+            "%2e" => ".",
+            "%2e%2e" | ".%2e" | "%2e." => "..",
+            _ => segment,
+        };
+        match decoded {
             "" | "." => {}
             ".." => {
                 out.pop();
@@ -296,5 +341,71 @@ mod tests {
         assert_eq!(normalize_path("/a/./b/../c"), "/a/c");
         assert_eq!(normalize_path("/../x"), "/x");
         assert_eq!(normalize_path("/"), "/");
+        // A server decodes the target before routing it, so the encoded forms are the same
+        // segments; resolving them here is what keeps robots matching honest.
+        assert_eq!(normalize_path("/public/%2e%2e/private/x"), "/private/x");
+        assert_eq!(normalize_path("/a/%2E/b"), "/a/b");
+    }
+
+    #[test]
+    fn a_url_without_a_path_keeps_its_query() {
+        // The bug this pins: the query used to be read as part of the host.
+        let url = Url::parse("http://example.com?x=1").unwrap();
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 80);
+        assert_eq!(url.path, "/");
+        assert_eq!(url.query, "x=1");
+        assert_eq!(url.request_target(), "/?x=1");
+        assert_eq!(url.to_string(), "http://example.com/?x=1");
+        // The same, with a port and a fragment.
+        let url = Url::parse("https://example.com:8443?a=b#frag").unwrap();
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 8443);
+        assert_eq!(url.path, "/");
+        assert_eq!(url.query, "a=b");
+    }
+
+    #[test]
+    fn control_characters_and_spaces_are_refused_in_every_part() {
+        for bad in [
+            "http://example.com/a b",
+            "http://example.com/\r\nX-Injected: 1",
+            "http://example.com/\nX-Injected: 1",
+            "http://example.com/\0",
+            "http://example.com/a?x=1\r\nX-Injected: 1",
+            "http://exa mple.com/",
+            "http://example.com/\u{7f}",
+        ] {
+            let err = Url::parse(bad).unwrap_err();
+            assert!(
+                err.contains("control character or a space"),
+                "{bad:?} was not refused cleanly: {err}"
+            );
+        }
+        // A relative reference cannot carry one into the path or the query either.
+        let base = Url::parse("https://h.example/a").unwrap();
+        for bad in ["/x\r\nY: z", "x y", "?q=a b", "/a\tb"] {
+            assert!(base.join(bad).is_err(), "{bad:?} should not join");
+        }
+        // A clean reference still joins.
+        assert_eq!(
+            base.join("/ok?q=1").unwrap().to_string(),
+            "https://h.example/ok?q=1"
+        );
+    }
+
+    #[test]
+    fn dot_segments_are_normalised_on_parse_and_on_a_rooted_reference() {
+        let url = Url::parse("http://h.example/public/../private/secret").unwrap();
+        assert_eq!(url.path, "/private/secret");
+        assert_eq!(
+            url.to_string(),
+            "http://h.example/private/secret",
+            "the server must receive the normalised form"
+        );
+        let base = Url::parse("http://h.example/").unwrap();
+        let joined = base.join("/public/../private/x?y=1").unwrap();
+        assert_eq!(joined.path, "/private/x");
+        assert_eq!(joined.query, "y=1");
     }
 }

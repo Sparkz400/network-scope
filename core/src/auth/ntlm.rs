@@ -247,6 +247,21 @@ pub fn nt_hash(password: &str) -> [u8; 16] {
     md4(&utf16)
 }
 
+/// The Windows `FILETIME` for a Unix time: 100 ns ticks since 1601-01-01, not Unix nanoseconds.
+///
+/// NTLMv2 puts this value in the blob's `TimeStamp` field, and a server compares it against its own
+/// clock (with a skew allowance). Sending Unix nanoseconds is off by a factor of 100 and four
+/// centuries, which makes the server reject the response as stale or as clock skew.
+pub fn filetime(unix: std::time::Duration) -> u64 {
+    /// Seconds from 1601-01-01 to 1970-01-01.
+    const EPOCH_DIFFERENCE_SECS: u64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    unix.as_secs()
+        .saturating_add(EPOCH_DIFFERENCE_SECS)
+        .saturating_mul(TICKS_PER_SEC)
+        .saturating_add(u64::from(unix.subsec_nanos()) / 100)
+}
+
 /// A fresh 8-byte client challenge, from the system randomness.
 pub fn client_challenge() -> [u8; 8] {
     use ring::rand::SecureRandom;
@@ -265,6 +280,10 @@ pub fn utf16le(text: &str) -> Vec<u8> {
 }
 
 /// The NTLMv2 hash: `HMAC-MD5(NT hash, UTF-16LE(uppercase(user) + domain))`.
+///
+/// The domain is *not* upper-cased here: the server computes the same hash from the domain the
+/// client puts on the wire, so the caller must pass the exact string it sends (SMB sends the domain
+/// upper-cased, so it passes the upper-cased form).
 pub fn v2_hash(user: &str, domain: &str, password: &str) -> [u8; 16] {
     let mut material = utf16le(&user.to_uppercase());
     material.extend_from_slice(&utf16le(domain));
@@ -272,6 +291,9 @@ pub fn v2_hash(user: &str, domain: &str, password: &str) -> [u8; 16] {
 }
 
 /// The NTLMv2 `NtChallengeResponse` for a server challenge.
+///
+/// `timestamp` is a Windows `FILETIME` (see [`filetime`]); the caller converts the clock reading
+/// once so the blob and any test share the same unit.
 ///
 /// Returns `(nt_proof_str, nt_challenge_response)`: the first is the value the server verifies, the
 /// second is the blob that carries it (and the client challenge) on the wire.
@@ -283,15 +305,48 @@ pub fn v2_response(
     client_challenge: [u8; 8],
     timestamp: u64,
 ) -> ([u8; 16], Vec<u8>) {
+    v2_response_with(
+        user,
+        domain,
+        password,
+        server_challenge,
+        client_challenge,
+        timestamp,
+        &[],
+    )
+}
+
+/// [`v2_response`] with the server's `TargetInfo` AV pairs.
+///
+/// MS-NLMP hashes the blob including the target info the server sent, so a response built with an
+/// empty AV-pair list only verifies against a server that also sent one. Windows always sends its
+/// AV pairs (and often a `MsvAvTimestamp`), so the challenge's target info must be echoed here.
+pub fn v2_response_with(
+    user: &str,
+    domain: &str,
+    password: &str,
+    server_challenge: [u8; 8],
+    client_challenge: [u8; 8],
+    timestamp: u64,
+    target_info: &[u8],
+) -> ([u8; 16], Vec<u8>) {
     let v2 = v2_hash(user, domain, password);
-    // The blob: version, reserved, timestamp, client challenge, reserved, then the target info the
-    // server sent (this implementation sends the minimum the protocol allows: an empty target info
-    // with its terminator).
+    // The blob: version, reserved, timestamp, client challenge, reserved, then the server's target
+    // info (an empty list is its own four-byte terminator).
     let mut blob = vec![0x01, 0x01, 0, 0, 0, 0, 0, 0];
     blob.extend_from_slice(&timestamp.to_le_bytes());
     blob.extend_from_slice(&client_challenge);
     blob.extend_from_slice(&[0u8; 4]);
-    blob.extend_from_slice(&[0u8; 4]); // empty target info, terminator included
+    if target_info.is_empty() {
+        blob.extend_from_slice(&[0u8; 4]); // empty target info, terminator included
+    } else {
+        blob.extend_from_slice(target_info);
+        if !target_info.ends_with(&[0, 0, 0, 0]) {
+            blob.extend_from_slice(&[0u8; 4]); // terminate a list the server left open
+        }
+        // The NTLMv2 blob ends with a four-byte terminator after the AV pairs.
+        blob.extend_from_slice(&[0u8; 4]);
+    }
     let mut proof_input = Vec::with_capacity(8 + blob.len());
     proof_input.extend_from_slice(&server_challenge);
     proof_input.extend_from_slice(&blob);
@@ -299,6 +354,34 @@ pub fn v2_response(
     let mut response = proof.to_vec();
     response.extend_from_slice(&blob);
     (proof, response)
+}
+
+/// The `MsvAvTimestamp` a server put in its `TargetInfo`, when it sent one.
+///
+/// Using the server's timestamp keeps the response inside its clock-skew window even when the
+/// scanner's clock is off; MS-NLMP allows the client to echo it instead of reading its own clock.
+pub fn server_timestamp(target_info: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    while at + 4 <= target_info.len() {
+        let id = u16::from_le_bytes([target_info[at], target_info[at + 1]]);
+        let len = usize::from(u16::from_le_bytes([
+            target_info[at + 2],
+            target_info[at + 3],
+        ]));
+        at += 4;
+        if id == 0 {
+            return None; // MsvAvEOL before a timestamp
+        }
+        let end = at.checked_add(len)?;
+        if end > target_info.len() {
+            return None;
+        }
+        if id == 7 && len == 8 {
+            return Some(u64::from_le_bytes(target_info[at..end].try_into().ok()?));
+        }
+        at = end;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -373,6 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn a_filetime_is_100ns_ticks_since_1601_not_unix_nanoseconds() {
+        use std::time::Duration;
+        assert_eq!(filetime(Duration::ZERO), 116_444_736_000_000_000);
+        // A whole second is ten million ticks.
+        assert_eq!(filetime(Duration::from_secs(1)), 116_444_736_010_000_000);
+        // 1_700_000_000.123456789 is 133_444_736_001_234_567 ticks; the last digit is truncated.
+        assert_eq!(
+            filetime(Duration::new(1_700_000_000, 123_456_789)),
+            133_444_736_001_234_567
+        );
+        // The Unix nanosecond value would be 100 times this, which is the bug this replaces.
+        assert_ne!(
+            filetime(Duration::new(1_700_000_000, 0)),
+            1_700_000_000 * 1_000_000_000
+        );
+    }
+
+    #[test]
     fn the_v2_response_has_the_shape_ntlm_expects() {
         let (proof, response) = v2_response(
             "User",
@@ -402,6 +503,39 @@ mod tests {
             v2_response("User", "Domain", "Password", [0; 8], [0; 8], 0).0,
             v2_response("User", "Domain", "password", [0; 8], [0; 8], 0).0
         );
+    }
+
+    #[test]
+    fn the_v2_response_echoes_the_servers_target_info() {
+        // MsvAvNbDomainName "CD" followed by MsvAvEOL.
+        let av = [
+            0x02, 0x00, 0x04, 0x00, b'C', 0x00, b'D', 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let (proof, response) = v2_response_with("alice", "CORP", "pw", [1; 8], [2; 8], 42, &av);
+        // The blob starts after the 16-byte proof; its AV pairs start at blob offset 28.
+        let blob = &response[16..];
+        assert_eq!(&blob[28..28 + av.len()], &av, "the AV pairs are echoed");
+        // The proof verifies over server challenge + the whole blob.
+        let mut input = vec![1u8; 8];
+        input.extend_from_slice(blob);
+        assert_eq!(hmac_md5(&v2_hash("alice", "CORP", "pw"), &input), proof);
+        // The target info is part of what is hashed, so a different list changes the proof.
+        let (other, _) = v2_response_with("alice", "CORP", "pw", [1; 8], [2; 8], 42, &[]);
+        assert_ne!(proof, other);
+    }
+
+    #[test]
+    fn a_server_timestamp_is_read_from_the_target_info() {
+        let mut info = vec![0x02, 0x00, 0x02, 0x00, b'C', 0x00];
+        // MsvAvTimestamp (id 7) with an 8-byte FILETIME.
+        info.extend_from_slice(&[0x07, 0x00, 0x08, 0x00]);
+        info.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        info.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(server_timestamp(&info), Some(0x0102_0304_0506_0708));
+        // Empty, terminator-only and truncated lists are not timestamps.
+        assert_eq!(server_timestamp(&[]), None);
+        assert_eq!(server_timestamp(&[0x00; 4]), None);
+        assert_eq!(server_timestamp(&[0x07, 0x00, 0x08, 0x00, 1, 2]), None);
     }
 
     #[test]

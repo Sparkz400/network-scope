@@ -32,13 +32,17 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
 fn ot_diff(ctx: &mut Ctx) -> Result<(), String> {
     let (left_scan, right_scan) = (ctx.id(0)?, ctx.id(1)?);
     let report = crate::ot::diff::diff(&ctx.scan(0)?, &ctx.scan(1)?, left_scan, right_scan);
+    // The exit gate is computed before the output branch: a JSON caller with
+    // `--fail-on-findings` must get the same status the text caller gets.
+    let gated = ctx.fail_on_findings() && !report.is_quiet();
     if ctx.opts.get("format").map(String::as_str) == Some("json") {
         let doc = crate::schema::object("ot-program-diff", &report)?;
-        return output(&format!("{doc}\n"), &ctx.opts);
+        output(&format!("{doc}\n"), &ctx.opts)?;
+    } else {
+        output(&crate::ot::diff::text(&report), &ctx.opts)?;
     }
-    output(&crate::ot::diff::text(&report), &ctx.opts)?;
     // The same exit gate the host diff offers: a change is a finding-level event.
-    if ctx.fail_on_findings() && !report.is_quiet() {
+    if gated {
         ctx.status = ExitCode::Findings;
     }
     Ok(())

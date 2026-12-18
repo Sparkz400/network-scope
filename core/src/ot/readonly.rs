@@ -1137,18 +1137,25 @@ pub struct CatalogEntry {
     pub tcp: bool,
     /// The option that has to be given for it to be sent.
     pub optin: Optin,
+    /// True when `ot::identify` (the `--ot` identification) sends it. The four Modbus address
+    /// reads are allow-listed but belong to the explicit `ot-read` command only, so a scan must
+    /// not plan them.
+    pub identify: bool,
 }
 
 /// Every request of every allow-list, built from the allow-list values themselves, with the port
-/// it is sent to. This is exactly the set `ot::identify` can send; the dry run lists it.
+/// it is sent to. This is exactly the set the read-only can send: the entries with
+/// [`CatalogEntry::identify`] are what `ot::identify` sends during a scan, the rest only run on
+/// an explicit command (`ot-read`).
 pub fn catalog() -> Vec<CatalogEntry> {
     let mut out = vec![];
-    let mut add = |info: RequestInfo, port: u16, tcp: bool| {
+    let mut add = |info: RequestInfo, port: u16, tcp: bool, identify: bool| {
         out.push(CatalogEntry {
             info,
             port,
             tcp,
             optin: Optin::No,
+            identify,
         })
     };
     for f in ModbusFunction::ALLOWED {
@@ -1157,14 +1164,15 @@ pub fn catalog() -> Vec<CatalogEntry> {
         } else {
             ModbusRequest::new(1, f)
         };
-        add(request.info(), 502, true);
+        // Identify a device with Read Device Identification; the address reads are `ot-read`.
+        add(request.info(), 502, true, !f.is_address_read());
     }
     if let Some(cr) = S7Request::connection_request(0, 2) {
-        add(cr.info(), 102, true);
+        add(cr.info(), 102, true, true);
     }
-    add(S7Request::setup_communication().info(), 102, true);
+    add(S7Request::setup_communication().info(), 102, true, true);
     for szl in S7Szl::ALLOWED {
-        add(S7Request::read_szl(2, szl).info(), 102, true);
+        add(S7Request::read_szl(2, szl).info(), 102, true, true);
     }
     for m in OpcUaMessage::ALLOWED {
         let request = match m {
@@ -1174,16 +1182,16 @@ pub fn catalog() -> Vec<CatalogEntry> {
             OpcUaMessage::FindServers => OpcUaRequest::find_servers(0, 0, ""),
             OpcUaMessage::CloseSecureChannel => OpcUaRequest::close_secure_channel(0, 0),
         };
-        add(request.info(), 4840, true);
+        add(request.info(), 4840, true, true);
     }
     for c in EnipCommand::ALLOWED {
-        add(EnipRequest::new(c).info(), 44818, true);
+        add(EnipRequest::new(c).info(), 44818, true, true);
     }
     for s in BacnetService::ALLOWED {
-        add(BacnetRequest::new(s).info(), 47808, false);
+        add(BacnetRequest::new(s).info(), 47808, false, true);
     }
     for (info, port, tcp) in more::catalog_entries() {
-        add(info, port, tcp);
+        add(info, port, tcp, true);
     }
     for (info, port, tcp, optin) in tcp_more::catalog_entries() {
         out.push(CatalogEntry {
@@ -1191,6 +1199,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             port,
             tcp,
             optin,
+            identify: true,
         });
     }
     out
@@ -1329,16 +1338,28 @@ impl<'a> DcpFrameTx<'a> {
         request: &DcpRequest,
         permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
     ) -> Result<(), String> {
-        debug_assert_eq!(
-            permit.technique(),
-            crate::policy::Technique::DcpIdentify,
-            "a DCP permit authorises the dcp-identify technique"
-        );
+        check_dcp_permit(permit)?;
         if let Some(log) = &self.1 {
             log.record(PacketKind::DcpIdentify, request.info().label());
         }
         self.0.send(&request.encode(), permit)
     }
+}
+
+/// The technique a DCP frame send requires, checked in every build: a release build must refuse a
+/// permit minted for another technique just as a debug build does (a `debug_assert` would accept
+/// it on the wire).
+fn check_dcp_permit(
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<(), String> {
+    let technique = permit.technique();
+    if technique != crate::policy::Technique::DcpIdentify {
+        return Err(format!(
+            "Refusing the DCP frame: the permit authorises {}, not dcp-identify",
+            technique.id()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1502,6 +1523,77 @@ mod tests {
                 assert_eq!(DcpService::of_frame(&bytes), Some(s));
             }
         }
+    }
+
+    /// A DCP frame needs a `dcp-identify` permit in every build: a permit minted for another
+    /// technique must be refused, not accepted the way a `debug_assert` accepts it in release.
+    #[test]
+    fn a_dcp_frame_needs_a_dcp_permit() {
+        let gate = crate::core::Gate::unlimited();
+        let effective = crate::policy::Policy::default().resolve();
+        let mut cx =
+            crate::authority::Cx::new(&gate, crate::authority::Lease::unbounded(&effective));
+        let dcp = cx
+            .authorize::<crate::authority::OtRead>(crate::policy::Technique::DcpIdentify)
+            .unwrap();
+        assert!(check_dcp_permit(&dcp).is_ok());
+        let other = cx
+            .authorize::<crate::authority::OtRead>(crate::policy::Technique::OtIdentify)
+            .unwrap();
+        let err = check_dcp_permit(&other).unwrap_err();
+        assert!(
+            err.contains("dcp-identify") && err.contains("ot-identify"),
+            "{err}"
+        );
+    }
+
+    /// `--ot` plans only what identification sends: the four Modbus address reads are in the
+    /// allow-list for the explicit `ot-read` command only.
+    #[test]
+    fn the_catalog_separates_the_identification_from_the_explicit_content_read() {
+        let catalog = catalog();
+        let identify: Vec<&CatalogEntry> = catalog.iter().filter(|e| e.identify).collect();
+        let modbus: Vec<&&CatalogEntry> = identify.iter().filter(|e| e.port == 502).collect();
+        assert_eq!(
+            modbus
+                .iter()
+                .map(|e| e.info.label())
+                .collect::<Vec<_>>()
+                .len(),
+            1,
+            "{:?}",
+            modbus.iter().map(|e| e.info.label()).collect::<Vec<_>>()
+        );
+        assert!(
+            modbus[0]
+                .info
+                .label()
+                .contains("Read Device Identification"),
+            "{}",
+            modbus[0].info.label()
+        );
+        for function in [
+            ModbusFunction::ReadCoils,
+            ModbusFunction::ReadDiscreteInputs,
+            ModbusFunction::ReadHoldingRegisters,
+            ModbusFunction::ReadInputRegisters,
+        ] {
+            let needle = format!(
+                "function {:#04x} ({})",
+                function.function_code(),
+                function.name()
+            );
+            let entry = catalog
+                .iter()
+                .find(|e| e.port == 502 && e.info.label().contains(&needle))
+                .unwrap_or_else(|| panic!("{needle} is allow-listed for ot-read"));
+            assert!(
+                !entry.identify,
+                "{} is not sent by identify",
+                entry.info.label()
+            );
+        }
+        assert_eq!(identify.len(), catalog.len() - 4);
     }
 
     #[test]

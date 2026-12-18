@@ -151,12 +151,24 @@ fn reads_inventory(command: &str, pos: &[String]) -> bool {
     let sub = pos.first().map_or("", String::as_str);
     match command {
         "history" | "changes" | "alerts" | "diff" | "export" | "report" | "findings"
-        | "devices" | "topology" | "ot-assets" | "search" | "segmentation" => true,
+        | "devices" | "topology" | "ot-assets" | "search" | "segmentation" | "graph"
+        | "backtest" => true,
         "baseline" => sub == "show",
         "research" => sub != "schema",
         "fingerprints" => sub != "favicon",
+        "vault" => sub == "audit",
         _ => false,
     }
+}
+/// Whether `--dry-run` means something for this command. Only the commands that would otherwise
+/// send or write accept it; a handler that ignores the flag would be worse than refusing it.
+fn dry_run_allowed(command: &str, pos: &[String]) -> bool {
+    let sub = pos.first().map_or("", String::as_str);
+    dryrun::COMMANDS.contains(&command)
+        || matches!(
+            (command, sub),
+            ("service", "install") | ("history", "prune") | ("vault", "close") | ("web", "mutate")
+        )
 }
 fn unknown(command: &str) -> String {
     format!("Unknown command {command}. Use --help.")
@@ -230,12 +242,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     // `service install --dry-run` prints the service command line (it sends nothing either);
     // `history prune --dry-run` counts what it would delete.
-    if opts.contains_key("dry-run")
-        && !matches!(command.as_str(), "service" | "history" | "web" | "vault")
-        && !dryrun::COMMANDS.contains(&command.as_str())
-    {
+    if opts.contains_key("dry-run") && !dry_run_allowed(command, &pos) {
         return Err(format!(
-            "--dry-run applies to {}, service install, history prune and vault close only",
+            "--dry-run applies to {}, service install, history prune, vault close and web mutate only",
             dryrun::COMMANDS.join(", ")
         ));
     }
@@ -245,11 +254,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     if opts.contains_key("sent-log")
         && !matches!(
             command.as_str(),
-            "scan" | "trace" | "dcp" | "ot-read" | "auth-check" | "web" | "kerberos"
+            "scan" | "trace" | "dcp" | "ot-read" | "auth-check" | "web" | "kerberos" | "wol"
         )
     {
         return Err(
-            "--sent-log applies to scan, trace, dcp and ot-read (monitor stores the log with each scan: see export --format json)".into(),
+            "--sent-log applies to scan, trace, dcp, ot-read, wol, auth-check, web and kerberos \
+             (monitor stores the log with each scan: see export --format json)"
+                .into(),
         );
     }
     if (opts.contains_key("randomize") || opts.contains_key("targets-file")) && command != "scan" {

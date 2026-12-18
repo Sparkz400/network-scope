@@ -106,6 +106,8 @@ pub enum Tamper {
     PacketsWentBackwards { seq: u64 },
     /// The final block does not describe the table it is compared against.
     FinalTableMismatch,
+    /// The cached head (`last`/`at_last`) does not follow from the last block.
+    HeadMismatch,
     /// The chain lacks the final block [`Chain::seal`] appends.
     NotSealed,
 }
@@ -127,6 +129,7 @@ impl std::fmt::Display for Tamper {
             Self::FinalTableMismatch => {
                 write!(f, "the sealed block does not describe the final sent log")
             }
+            Self::HeadMismatch => write!(f, "the chain head does not follow from its last block"),
             Self::NotSealed => write!(f, "the chain was never sealed"),
         }
     }
@@ -229,13 +232,31 @@ impl Chain {
             prev = b.sha.clone();
             last_packets = b.packets;
         }
-        if self.sealed {
-            let Some(final_block) = self.blocks.last() else {
-                return Err(Tamper::NotSealed);
-            };
-            if table_digest(entries) != final_block.table {
-                return Err(Tamper::FinalTableMismatch);
+        // The cached head is part of the chain's state, not a comment on it: a deserialized chain
+        // whose `last`/`at_last` no longer follow from its blocks is edited, not merely unsealed.
+        match self.blocks.last() {
+            Some(last) => {
+                if self.last != last.sha || self.at_last != last.packets {
+                    return Err(Tamper::HeadMismatch);
+                }
             }
+            None => {
+                if self.last != origin() || self.at_last != 0 {
+                    return Err(Tamper::HeadMismatch);
+                }
+            }
+        }
+        // A chain that was never sealed cannot be checked against the log it claims to describe.
+        // Accepting it would let an edited file pass by clearing the `sealed` flag, so this is a
+        // failure and the message says why.
+        if !self.sealed {
+            return Err(Tamper::NotSealed);
+        }
+        let Some(final_block) = self.blocks.last() else {
+            return Err(Tamper::NotSealed);
+        };
+        if table_digest(entries) != final_block.table {
+            return Err(Tamper::FinalTableMismatch);
         }
         Ok(self.blocks.len())
     }
@@ -376,5 +397,28 @@ mod tests {
         // An empty object is a fresh chain, so older snapshots still load.
         let legacy: Chain = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy, Chain::new());
+    }
+
+    #[test]
+    fn an_unsealed_chain_does_not_verify_against_a_log() {
+        // Clearing the `sealed` flag used to let an edited log pass; it is now a failure.
+        let mut c = Chain::new();
+        c.seal(5, &entries(5));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        value["sealed"] = serde_json::Value::Bool(false);
+        let edited: Chain = serde_json::from_value(value).unwrap();
+        assert_eq!(edited.verify(&entries(5)), Err(Tamper::NotSealed));
+    }
+
+    #[test]
+    fn a_forged_head_does_not_verify() {
+        let mut c = Chain::new();
+        c.seal(5, &entries(5));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        value["last"] = serde_json::Value::String(origin());
+        let edited: Chain = serde_json::from_value(value).unwrap();
+        assert_eq!(edited.verify(&entries(5)), Err(Tamper::HeadMismatch));
     }
 }

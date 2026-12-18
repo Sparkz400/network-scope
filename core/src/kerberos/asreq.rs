@@ -102,7 +102,15 @@ pub fn classify(answer: &[u8]) -> Verdict {
     };
     match tag {
         // AS-REP: a ticket came back without pre-authentication. The encrypted part is never read.
-        0x6b => Verdict::Roastable,
+        0x6b => {
+            if as_rep_encrypted_part(content) {
+                Verdict::Roastable
+            } else {
+                Verdict::Inconclusive(
+                    "the AS-REP is truncated or carries no complete encrypted part".into(),
+                )
+            }
+        }
         // KRB-ERROR.
         0x7e => {
             let Some((inner_tag, inner, _)) = read(content, 0) else {
@@ -120,6 +128,33 @@ pub fn classify(answer: &[u8]) -> Verdict {
         }
         other => Verdict::Inconclusive(format!("unexpected application tag 0x{other:02x}")),
     }
+}
+
+/// True when an AS-REP body is a SEQUENCE with a complete `[6] enc-part` SEQUENCE.
+///
+/// `AS-REP ::= [APPLICATION 11] SEQUENCE { pvno, msg-type, crealm, cname, ticket, enc-part }`, and
+/// `enc-part` is `[6] EncryptedData` — an explicit `[6]` wrapper around a SEQUENCE. A truncated or
+/// garbage application tag must not be reported as a roastable account just because its outer byte
+/// is 0x6b.
+fn as_rep_encrypted_part(content: &[u8]) -> bool {
+    let Some((tag, body, _)) = read(content, 0) else {
+        return false;
+    };
+    if tag != 0x30 {
+        return false;
+    }
+    let mut at = 0;
+    while let Some((field, value, next)) = read(body, at) {
+        if field == 0xa6 {
+            // `[6]` is explicitly tagged: its content must be the EncryptedData SEQUENCE.
+            return matches!(read(value, 0), Some((0x30, _, _)));
+        }
+        if next == 0 {
+            break;
+        }
+        at = next;
+    }
+    false
 }
 
 /// Finds the `[6] error-code` inside a KRB-ERROR body.
@@ -517,8 +552,8 @@ mod tests {
 
     #[test]
     fn answers_are_classified_by_what_they_are() {
-        // An AS-REP: [APPLICATION 11] { SEQUENCE ... }.
-        let as_rep = tlv(0x6b, &sequence(&[tlv(0xa0, &integer(5))]));
+        // A structurally valid AS-REP: [APPLICATION 11] { SEQUENCE { ... [6] EncryptedData } }.
+        let as_rep = as_rep();
         assert_eq!(classify(&as_rep), Verdict::Roastable);
         assert!(classify(&as_rep).is_roastable());
         // KRB-ERROR with code 25.
@@ -534,6 +569,55 @@ mod tests {
         assert!(!classify(b"\x30\x00").is_conclusive());
         assert!(!classify(b"junk").is_conclusive());
         assert!(!classify(&tlv(0x61, &sequence(&[]))).is_conclusive());
+    }
+
+    /// A structurally valid AS-REP with a complete `[6] EncryptedData`.
+    fn as_rep() -> Vec<u8> {
+        tlv(
+            0x6b,
+            &sequence(&[
+                tlv(0xa0, &integer(5)),  // pvno
+                tlv(0xa1, &integer(11)), // msg-type: AS-REP
+                tlv(0xa2, &general_string("CORP.LOCAL")),
+                tlv(
+                    0xa6,
+                    &sequence(&[
+                        tlv(0xa0, &integer(18)),                     // etype
+                        tlv(0xa2, &tlv(0x04, b"not a real cipher")), // cipher
+                    ]),
+                ),
+            ]),
+        )
+    }
+
+    #[test]
+    fn a_truncated_or_garbage_as_rep_is_inconclusive_not_roastable() {
+        // The outer tag is right but the length claims more bytes than arrived.
+        for answer in [
+            vec![0x6b, 0x05, 0x30],
+            vec![0x6b, 0x82, 0xFF, 0xFF, 0x30],
+            vec![0x6b, 0x05, 0x30, 0x03, 0xa6],
+        ] {
+            let verdict = classify(&answer);
+            assert!(!verdict.is_roastable(), "{answer:?} -> {verdict:?}");
+            assert!(!verdict.is_conclusive(), "{answer:?} -> {verdict:?}");
+        }
+        // A complete outer message whose body is not a SEQUENCE.
+        assert!(!classify(&tlv(0x6b, &integer(5))).is_conclusive());
+        // A SEQUENCE with no [6] enc-part at all.
+        assert!(!classify(&tlv(0x6b, &sequence(&[tlv(0xa0, &integer(5))]))).is_conclusive());
+        // A [6] present but not wrapping a SEQUENCE.
+        assert!(
+            !classify(&tlv(0x6b, &sequence(&[tlv(0xa6, &integer(18))]))).is_conclusive(),
+            "the enc-part must be an EncryptedData SEQUENCE"
+        );
+        // A [6] whose inner SEQUENCE is truncated.
+        assert!(
+            !classify(&tlv(0x6b, &sequence(&[tlv(0xa6, &[0x30, 0x05])]))).is_conclusive(),
+            "a truncated EncryptedData is not a roastable account"
+        );
+        // The valid shape is the only one that reports the finding.
+        assert_eq!(classify(&as_rep()), Verdict::Roastable);
     }
 
     fn krb_error(code: u32) -> Vec<u8> {
@@ -577,7 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_kdc_that_answers_without_preauth_is_roastable() {
-        let addr = kdc(tlv(0x6b, &sequence(&[tlv(0xa0, &integer(5))]))).await;
+        let addr = kdc(as_rep()).await;
         let gate = Gate::unlimited();
         let mut cx = Cx::new(&gate, Lease::explicit(Technique::KerberosAs));
         let verdict = exchange_asreq(

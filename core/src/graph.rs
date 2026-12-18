@@ -124,7 +124,7 @@ pub struct Graph {
     pub targets: String,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// Hosts that are tier-0 authorities, nearest first.
+    /// Tier-0 authority hosts as node ids, nearest first: `host:10.0.0.10`.
     pub tier0: Vec<String>,
 }
 
@@ -133,9 +133,10 @@ pub struct Graph {
 pub struct EdgeChange {
     pub from: String,
     pub to: String,
-    /// The edge kind, as it prints (`exposes`, `lateral`, `reads-data`, `reads-process`).
+    /// The edge kind's canonical id, as it prints (`exposes`, `lateral`, `reads-data`,
+    /// `reads-process`).
     pub kind: String,
-    /// The hazard, as it prints (`expose`, `lateral`, `read-data`, `read-process`).
+    /// The hazard's canonical id (`observe`, `elicit`, `traverse`, `mutate`, `ot-read`).
     pub hazard: String,
     pub evidence: String,
 }
@@ -145,7 +146,7 @@ pub struct EdgeChange {
 pub struct NewPath {
     pub from: String,
     pub to: String,
-    /// The riskiest hazard on the path, as it prints.
+    /// The riskiest hazard on the path, by its canonical id.
     pub hazard: String,
     /// The path as `node -> node -> node`.
     pub path: String,
@@ -257,13 +258,7 @@ pub struct ZoneReport {
 /// endpoints were observed.
 pub fn annotate_zones(graph: &mut Graph, model: &crate::segmentation::ZoneModel) -> ZoneReport {
     let zone_of = |id: &str| -> Option<String> {
-        let ip = id
-            .split_once(':')
-            .and_then(|(kind, rest)| matches!(kind, "host" | "service").then_some(rest))
-            .and_then(|rest| rest.rsplit_once(':').map(|(ip, _)| ip).or(Some(rest)))
-            .unwrap_or(rest_of(id))
-            .parse::<std::net::IpAddr>()
-            .ok()?;
+        let ip = node_ip(id)?;
         model.zone_of(ip).map(str::to_string)
     };
     let mut crossings = vec![];
@@ -318,8 +313,19 @@ pub fn annotate_zones(graph: &mut Graph, model: &crate::segmentation::ZoneModel)
     }
 }
 
-fn rest_of(id: &str) -> &str {
-    id.split_once(':').map(|(_, rest)| rest).unwrap_or(id)
+/// The address a node id names: `host:<ip>` or `service:<ip>:<port>`.
+///
+/// The naive `rsplit_once(':')` breaks on IPv6 addresses, because the address itself is full of
+/// colons. The kind prefix is stripped first and the remainder parsed as an address; for a service
+/// the port is split from the right and only the address part is parsed (brackets are accepted).
+pub fn node_ip(id: &str) -> Option<std::net::IpAddr> {
+    if let Some(rest) = id.strip_prefix("host:") {
+        return rest.trim_matches(['[', ']']).parse().ok();
+    }
+    let rest = id.strip_prefix("service:")?;
+    let (ip, port) = rest.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    ip.trim_matches(['[', ']']).parse().ok()
 }
 
 impl ZoneReport {
@@ -425,7 +431,7 @@ pub fn compare(base: &Graph, now: &Graph, base_scan: i64, now_scan: i64) -> Grow
                 from: node.id.clone(),
                 to: (*target).to_string(),
                 hazard: Graph::path_hazard(&path)
-                    .map(|h| format!("{h:?}").to_lowercase())
+                    .map(|h| h.id().to_string())
                     .unwrap_or_else(|| "none".into()),
                 path: ids.join(" -> "),
             });
@@ -464,8 +470,8 @@ fn change(e: &Edge) -> EdgeChange {
     EdgeChange {
         from: e.from.clone(),
         to: e.to.clone(),
-        kind: format!("{:?}", e.kind).to_lowercase().replace("edge", ""),
-        hazard: format!("{:?}", e.hazard).to_lowercase(),
+        kind: e.kind.id().to_string(),
+        hazard: e.hazard.id().to_string(),
         evidence: e.evidence.clone(),
     }
 }
@@ -641,6 +647,44 @@ pub fn build(snapshot: &Snapshot) -> Graph {
                 crosses_zone: false,
                 conduit_declared: None,
             });
+            // A data store and a management interface are not just open ports: they answer reads.
+            // The edge says what the service is, not that a credential for it was tried.
+            let (read_kind, read_evidence) = match kind {
+                NodeKind::Data => (
+                    EdgeKind::ReadsData,
+                    format!(
+                        "{service} ({port}) stores data: a read of it would return what this host holds"
+                    ),
+                ),
+                NodeKind::Ot => (
+                    EdgeKind::ReadsData,
+                    format!(
+                        "{service} ({port}) is an industrial endpoint: its registers and status are readable"
+                    ),
+                ),
+                NodeKind::Management => (
+                    EdgeKind::ReadsProcess,
+                    format!(
+                        "{service} ({port}) is a management interface: a process on this host is readable through it"
+                    ),
+                ),
+                _ => return,
+            };
+            edges.push(Edge {
+                from: host_id.clone(),
+                to: service_id,
+                kind: read_kind,
+                hazard: if kind == NodeKind::Ot {
+                    Hazard::OtRead
+                } else {
+                    Hazard::Observe
+                },
+                evidence: read_evidence,
+                zone_from: None,
+                zone_to: None,
+                crosses_zone: false,
+                conduit_declared: None,
+            });
         };
         for (port, service) in audit::TIER0 {
             if host.open.contains(port) {
@@ -697,8 +741,12 @@ pub fn build(snapshot: &Snapshot) -> Graph {
                 );
             }
         }
-        if host.open.contains(&88) || host.open.contains(&389) || host.open.contains(&636) {
-            tier0.push(ip.to_string());
+        if audit::TIER0
+            .iter()
+            .any(|(port, _)| host.open.contains(port))
+        {
+            // The node id, not the bare address: `compare` matches it against an edge's `to`.
+            tier0.push(format!("host:{ip}"));
         }
     }
     // Pass 2: lateral potential, edge by edge, with the observation that supports it.
@@ -725,7 +773,7 @@ pub fn build(snapshot: &Snapshot) -> Graph {
             for dc in snapshot
                 .hosts
                 .iter()
-                .filter(|h| h.open.contains(&88) || h.open.contains(&389) || h.open.contains(&636))
+                .filter(|h| audit::TIER0.iter().any(|(port, _)| h.open.contains(port)))
             {
                 if dc.ip == host.ip {
                     continue;
@@ -827,7 +875,7 @@ mod tests {
     #[test]
     fn a_controller_becomes_tier0_and_services_hang_off_hosts() {
         let graph = build(&snapshot(vec![host(10, vec![88, 389, 445])]));
-        assert_eq!(graph.tier0, vec!["10.0.0.10".to_string()]);
+        assert_eq!(graph.tier0, vec!["host:10.0.0.10".to_string()]);
         let kinds: Vec<&str> = graph.nodes.iter().map(|n| n.kind.id()).collect();
         assert!(kinds.contains(&"tier0"), "{kinds:?}");
         // Host -> every service it exposes.
@@ -837,6 +885,136 @@ mod tests {
             .filter(|e| e.kind == EdgeKind::Exposes)
             .count();
         assert_eq!(exposed, 3, "88, 389 and 445 are the only mapped ports");
+    }
+
+    #[test]
+    fn the_global_catalog_ports_make_a_host_tier0_in_both_passes() {
+        // 3268/3269 are the Global Catalog: a domain controller answers there, so a host with one is
+        // tier-0 in its own right, not only on 88/389/636.
+        for port in [3268, 3269] {
+            let graph = build(&snapshot(vec![host(10, vec![port])]));
+            assert_eq!(
+                graph.tier0,
+                vec!["host:10.0.0.10".to_string()],
+                "port {port}"
+            );
+            assert!(
+                graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == format!("service:10.0.0.10:{port}")
+                        && n.kind == NodeKind::Tier0),
+                "port {port} must be a tier-0 service node"
+            );
+        }
+        // The SMB-relay filter must treat a Global Catalog port as a controller too.
+        let graph = build(&snapshot(vec![host(20, vec![445]), host(10, vec![3269])]));
+        assert!(
+            graph.edges.iter().any(|e| e.kind == EdgeKind::Lateral
+                && e.from == "service:10.0.0.20:445"
+                && e.to == "host:10.0.0.10"),
+            "{:?}",
+            graph.edges
+        );
+    }
+
+    #[test]
+    fn data_ot_and_management_services_emit_the_reads_edges_the_docs_promise() {
+        let graph = build(&snapshot(vec![host(5, vec![5432, 445])]));
+        let edge = |from: &str, to: &str, kind: EdgeKind| {
+            graph
+                .edges
+                .iter()
+                .find(|e| e.from == from && e.to == to && e.kind == kind)
+        };
+        let data = edge(
+            "host:10.0.0.5",
+            "service:10.0.0.5:5432",
+            EdgeKind::ReadsData,
+        )
+        .expect("a database port is a data read");
+        assert_eq!(data.hazard, Hazard::Observe);
+        assert!(!data.evidence.is_empty());
+        let process = edge(
+            "host:10.0.0.5",
+            "service:10.0.0.5:445",
+            EdgeKind::ReadsProcess,
+        )
+        .expect("a management port is a process read");
+        assert_eq!(process.hazard, Hazard::Observe);
+        // An industrial read is classified as such, and is still a read of data.
+        let graph = build(&snapshot(vec![host(6, vec![502])]));
+        let ot = graph
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ReadsData && e.to == "service:10.0.0.6:502")
+            .expect("a Modbus port is a data read");
+        assert_eq!(ot.hazard, Hazard::OtRead);
+    }
+
+    #[test]
+    fn a_change_prints_the_canonical_ids() {
+        let graph = build(&snapshot(vec![host(5, vec![5432])]));
+        let data = graph
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ReadsData)
+            .unwrap();
+        let printed = change(data);
+        assert_eq!(printed.kind, "reads-data", "{printed:?}");
+        assert_eq!(printed.hazard, "observe", "{printed:?}");
+        let exposes = graph
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Exposes)
+            .unwrap();
+        assert_eq!(change(exposes).kind, "exposes");
+    }
+
+    #[test]
+    fn a_new_route_to_a_controller_is_a_new_tier0_path() {
+        let base = snapshot(vec![host(20, vec![445])]);
+        let now = snapshot(vec![host(20, vec![445]), host(10, vec![88, 389])]);
+        let growth = compare(&build(&base), &build(&now), 1, 2);
+        assert!(!growth.new_tier0_paths.is_empty(), "{growth:?}");
+        let path = &growth.new_tier0_paths[0];
+        assert_eq!(path.to, "host:10.0.0.10", "{growth:?}");
+        assert_eq!(path.hazard, "elicit", "{growth:?}");
+        assert!(path.path.contains("service:10.0.0.20:445"), "{}", path.path);
+        // The same pair with the controller in both scans is not a new path.
+        let base = snapshot(vec![host(20, vec![445]), host(10, vec![88])]);
+        let growth = compare(&build(&base), &build(&now), 1, 2);
+        assert!(growth.new_tier0_paths.is_empty(), "{growth:?}");
+    }
+
+    #[test]
+    fn ipv6_node_ids_resolve_to_their_address() {
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(node_ip("host:2001:db8::1"), Some(ip));
+        assert_eq!(node_ip("service:2001:db8::1:445"), Some(ip));
+        assert_eq!(node_ip("host:[2001:db8::1]"), Some(ip));
+        assert_eq!(node_ip("host:10.0.0.5"), Some("10.0.0.5".parse().unwrap()));
+        assert_eq!(
+            node_ip("service:10.0.0.5:445"),
+            Some("10.0.0.5".parse().unwrap())
+        );
+        assert_eq!(node_ip("host:not-an-address"), None);
+        assert_eq!(node_ip("service:10.0.0.5:notaport"), None);
+        assert_eq!(node_ip("service:no-port"), None);
+        assert_eq!(node_ip("nowhere"), None);
+    }
+
+    #[test]
+    fn an_ipv6_host_is_zoned_by_its_address() {
+        let model =
+            crate::segmentation::ZoneModel::parse(br#"{"zones": {"v6": ["2001:db8::/32"]}}"#)
+                .unwrap();
+        let mut v6 = host(5, vec![88]);
+        v6.ip = "2001:db8::5".parse().unwrap();
+        let mut graph = build(&snapshot(vec![v6]));
+        let report = annotate_zones(&mut graph, &model);
+        assert!(report.unzoned.is_empty(), "{report:?}");
+        assert!(report.crossings.is_empty(), "{report:?}");
     }
 
     #[test]

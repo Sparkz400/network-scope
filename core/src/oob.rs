@@ -55,15 +55,15 @@ pub struct Config {
 
 impl Config {
     /// A loopback HTTP listener with a fresh token, for `oob listen`.
-    pub fn new(http_port: u16, seconds: u64) -> Self {
-        Self {
+    pub fn new(http_port: u16, seconds: u64) -> Result<Self, String> {
+        Ok(Self {
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             http_port,
             dns_port: None,
-            token: new_token(),
+            token: new_token()?,
             max_hits: 50,
             seconds,
-        }
+        })
     }
     /// True when the bind address is a loopback address.
     pub fn is_loopback(&self) -> bool {
@@ -74,15 +74,20 @@ impl Config {
     }
 }
 
-/// A fresh 16-hex-character token from the system randomness.
-pub fn new_token() -> String {
+/// A fresh 32-hex-character (128-bit) token from the system randomness.
+///
+/// There is no fallback: a predictable token would let anyone who guessed it forge callbacks into
+/// the engagement's report, so without system randomness there is no token and no listener.
+pub fn new_token() -> Result<String, String> {
     use ring::rand::SecureRandom;
-    let mut bytes = [0u8; 8];
+    let mut bytes = [0u8; 16];
     if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-        // Without system randomness a predictable token is worse than no listener at all.
-        return "0000000000000000".into();
+        return Err(
+            "no system randomness is available: refusing to generate a predictable out-of-band token"
+                .into(),
+        );
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Which listener saw the callback.
@@ -540,12 +545,13 @@ mod tests {
     const TEST_TOKEN: &str = "8f3a2c1d4b5e6f70";
 
     #[test]
-    fn a_token_is_sixteen_hex_characters_and_varies() {
-        let a = new_token();
-        let b = new_token();
-        assert_eq!(a.len(), 16);
+    fn a_token_is_thirty_two_hex_characters_and_varies() {
+        let a = new_token().unwrap();
+        let b = new_token().unwrap();
+        assert_eq!(a.len(), 32, "128 bits, not the old 64");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+        assert_ne!(a, "0".repeat(32), "there is no predictable placeholder");
     }
 
     #[test]
@@ -585,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_callback_is_recorded_and_an_unknown_token_is_only_counted() {
-        let mut config = Config::new(0, 1);
+        let mut config = Config::new(0, 1).unwrap();
         config.max_hits = 5;
         let report = tokio::spawn(async move {
             // Find the port first, then send while the listener runs.
@@ -623,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_non_loopback_bind_is_visible_to_the_caller() {
-        let mut config = Config::new(8080, 1);
+        let mut config = Config::new(8080, 1).unwrap();
         assert!(config.is_loopback());
         config.bind = "0.0.0.0".parse().unwrap();
         assert!(!config.is_loopback());

@@ -149,13 +149,35 @@ fn ot_identity(host: &crate::scan::Host) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// True for the identity keys the OT probes write. The prefixes are the protocol labels
-/// `ot::identify` uses; a scan that ran with `--ot` is the only producer.
+/// The identity-key prefixes the OT probes write: the protocol labels `ot::identify` (its
+/// `TARGETS` table, `identify_tcp_more` and `ot.refused`) puts before the field name. A scan that
+/// ran with `--ot` is the only producer.
+///
+/// Both forms of the two labels that changed are accepted: `ENIP` was renamed to the real
+/// `EtherNet/IP` label and `FINS` to `Omron FINS`/`Omron FINS/TCP`, and a scan stored by an older
+/// build still carries the old keys.
+const PREFIXES: [&str; 17] = [
+    "S7.",
+    "Modbus",
+    "ENIP",
+    "EtherNet/IP",
+    "BACnet",
+    "OPC UA",
+    "FINS",
+    "Omron FINS",
+    "MELSEC",
+    "DNP3",
+    "Fox",
+    "Niagara Fox",
+    "MQTT",
+    "KNX",
+    "KNXnet/IP",
+    "ot.",
+    "OT.",
+];
+
+/// True for the identity keys the OT probes write.
 fn is_ot_key(key: &str) -> bool {
-    const PREFIXES: [&str; 12] = [
-        "S7.", "Modbus", "ENIP", "BACnet", "OPC UA", "FINS", "MELSEC", "DNP3", "Fox", "MQTT",
-        "KNX", "ot.",
-    ];
     PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
@@ -360,6 +382,7 @@ pub fn text(report: &Report) -> String {
 mod tests {
     use super::*;
     use crate::scan::Host;
+    use std::collections::BTreeSet;
 
     fn device(ip: &str, identity: &[(&str, &str)]) -> Host {
         let mut h = Host {
@@ -431,6 +454,58 @@ mod tests {
         assert!(change.does_not_prove.contains("control logic"));
         assert_eq!(report.of(Class::Firmware).count(), 1);
         assert!(!report.is_quiet());
+    }
+
+    /// The keys `ot::identify` writes carry the protocol labels of its `TARGETS` table
+    /// (`EtherNet/IP`, `Omron FINS`, `Niagara Fox`), so a change there is a change of an OT device.
+    #[test]
+    fn the_identity_keys_identification_writes_are_compared() {
+        let before = snapshot(vec![device(
+            "10.0.0.5",
+            &[
+                ("EtherNet/IP.product_name", "CompactLogix 5380"),
+                ("Omron FINS.model", "CP1L"),
+                ("Niagara Fox.product", "Niagara"),
+            ],
+        )]);
+        let after = snapshot(vec![device(
+            "10.0.0.5",
+            &[
+                ("EtherNet/IP.product_name", "CompactLogix 5480"),
+                ("Omron FINS.model", "CP1H"),
+                ("Niagara Fox.product", "Niagara"),
+            ],
+        )]);
+        let report = diff(&before, &after, 1, 2);
+        assert_eq!(report.changed, 2, "{report:?}");
+        let keys: BTreeSet<&str> = report.devices[0]
+            .changes
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert!(keys.contains("EtherNet/IP.product_name"), "{keys:?}");
+        assert!(keys.contains("Omron FINS.model"), "{keys:?}");
+        assert!(
+            report
+                .of(Class::Identity)
+                .any(|c| c.key == "EtherNet/IP.product_name"),
+            "{report:?}"
+        );
+        // A scan stored by an older build carries the old abbreviations; they still count.
+        for key in [
+            "ENIP.product_name",
+            "FINS.model",
+            "Fox.hello",
+            "Omron FINS/TCP.model",
+            "KNXnet/IP.device",
+            "ot.refused",
+        ] {
+            assert!(is_ot_key(key), "{key} is OT identity");
+        }
+        // And a key that is not OT identity is not compared.
+        for key in ["svc.502", "http.80.title", "tls.443.subject", "banner.22"] {
+            assert!(!is_ot_key(key), "{key} is not OT identity");
+        }
     }
 
     #[test]

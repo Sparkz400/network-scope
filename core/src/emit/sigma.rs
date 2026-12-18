@@ -6,7 +6,7 @@
 //! Zeek's `signatures.log` (the signature name the Zeek renderer emits), so the Sigma rule selects
 //! that name. The alternative — matching ports in `conn.log` — is what every port scan produces and
 //! would page on the first port sweep; it is not a probe's detection.
-use super::Emission;
+use super::{Emission, NameTarget, escape_for, probe_name};
 
 /// A deterministic UUID-shaped id derived from the emission, so a rule's identity is stable in a
 /// diff and across runs (Sigma wants a UUID; we derive it instead of storing a random one).
@@ -38,14 +38,19 @@ pub fn stable_id(emission: &Emission) -> String {
 /// The Sigma rule for one emission.
 pub fn rule(emission: &Emission) -> String {
     let name = signature_name(emission);
+    // Both scalars are YAML single-quoted: a quote inside is doubled, and the name is already one
+    // printable line (a line break would start another key).
+    let yaml = escape_for(&name, NameTarget::Yaml);
     let ports = emission
         .ports
         .iter()
         .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+        .collect::<Vec<_>>();
     let mut out = String::new();
-    out.push_str(&format!("title: Network Scope probe {}\n", emission.probe));
+    out.push_str(&format!(
+        "title: 'Network Scope probe {}'\n",
+        escape_for(&probe_name(&emission.probe), NameTarget::Yaml)
+    ));
     out.push_str(&format!("id: {}\n", stable_id(emission)));
     out.push_str("status: experimental\n");
     out.push_str("description: A Network Scope probe was observed by the sensor.\n");
@@ -55,9 +60,14 @@ pub fn rule(emission: &Emission) -> String {
     out.push_str("author: Network Scope\n");
     out.push_str("logsource:\n  product: zeek\n  service: signatures\n");
     out.push_str("detection:\n  selection:\n");
-    out.push_str(&format!("    sig_id: '{name}'\n"));
+    out.push_str(&format!("    sig_id: '{yaml}'\n"));
     if !ports.is_empty() {
-        out.push_str(&format!("  port_filter:\n    id.resp_p: '{ports}'\n"));
+        // One YAML list, not a comma-joined scalar: `id.resp_p` is a number in Zeek's log, and a
+        // two-port probe must match either port (and stay typed as a list).
+        out.push_str("  port_filter:\n    id.resp_p:\n");
+        for port in &ports {
+            out.push_str(&format!("      - {port}\n"));
+        }
         out.push_str("  condition: selection and port_filter\n");
     } else {
         out.push_str("  condition: selection\n");
@@ -71,10 +81,10 @@ pub fn rule(emission: &Emission) -> String {
 
 /// The signature name the Zeek renderer uses, so the two families agree exactly.
 pub fn signature_name(emission: &Emission) -> String {
-    format!(
-        "Network Scope probe {}",
-        emission.probe.replace(['"', '\\'], "_")
-    )
+    // The logical name: what the Zeek signature is registered under and what the Zeek log holds,
+    // after the shared sanitizer flattened the user's probe name. Each renderer escapes it for
+    // its own syntax (`escape_for`), so the two families agree on the value, not on the spelling.
+    format!("Network Scope probe {}", probe_name(&emission.probe))
 }
 
 #[cfg(test)]
@@ -95,18 +105,35 @@ mod tests {
     #[test]
     fn a_rule_selects_the_zeek_signature_and_the_port() {
         let rule = rule(&emission(vec![6379], b"INFO"));
-        assert!(rule.contains("title: Network Scope probe redis"), "{rule}");
+        assert!(
+            rule.contains("title: 'Network Scope probe redis'"),
+            "{rule}"
+        );
         assert!(rule.contains("service: signatures"), "{rule}");
         assert!(
             rule.contains("sig_id: 'Network Scope probe redis'"),
             "{rule}"
         );
-        assert!(rule.contains("id.resp_p: '6379'"), "{rule}");
+        assert!(rule.contains("id.resp_p:\n      - 6379"), "{rule}");
         assert!(
             rule.contains("condition: selection and port_filter"),
             "{rule}"
         );
         assert!(rule.contains("level: low"), "{rule}");
+    }
+
+    /// `id.resp_p` is a number in Zeek's log: a multi-port probe is a YAML list, never a
+    /// comma-joined string that matches nothing.
+    #[test]
+    fn a_multi_port_probe_filters_a_yaml_list_of_ports() {
+        let rule = rule(&emission(vec![389, 3268], b""));
+        assert!(rule.contains("  port_filter:\n"), "{rule}");
+        assert!(
+            rule.contains("    id.resp_p:\n      - 389\n      - 3268\n"),
+            "{rule}"
+        );
+        assert!(!rule.contains("id.resp_p: '"), "{rule}");
+        assert_eq!(rule.matches("- 389").count(), 1, "{rule}");
     }
 
     #[test]

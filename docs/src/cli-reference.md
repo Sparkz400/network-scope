@@ -162,7 +162,7 @@ These apply to `scan` and `monitor`.
 | `--tui` | off | Live terminal view |
 | `--format FMT` / `--output FILE` | json | Also write an export of the finished scan |
 | `--db FILE` | | Inventory database |
-| `--dry-run` | off | Print, per host, exactly which packet types the command would send, and send nothing (see [Dry run and sent log](#dry-run-and-sent-log)); `scan`, `monitor`, `trace`, `dcp`, `wol` |
+| `--dry-run` | off | Print, per host, exactly which packet types the command would send, and send nothing (see [Dry run and sent log](#dry-run-and-sent-log)); `scan`, `monitor`, `trace`, `dcp`, `wol`, `ot-read`; `web mutate` prints its PUT/GET/DELETE plan, `vault close` lists what it would seal, `service install` prints the service command line and `history prune` counts what it would delete. Any other command refuses the flag |
 | `--incremental` | off | `scan`, `monitor`: a fast repeat scan. The newest complete scan of exactly the same targets (with the same ports and detection settings) is the base. Per host: the ports that were open are probed again plus a sample (the likeliest ports and a rotating slice, so every port is reached after a few scans); a service whose banner (or web server status line, `Server` header and title) hashes the same keeps its identification; UDP results and traceroutes of hosts that answered before are copied. Copied data is marked and never counted as checked: see [Fast repeat scans](scanning-engine.md#fast-repeat-scans). Without a usable base scan a full scan runs and says why |
 | `--full-every N` | 10 | `monitor --incremental`: every Nth cycle (the first, the N+1st, ...) is a full scan; 0 means only the first |
 | `--keep N` | all | `monitor`: after each cycle, keep only the newest N scans of these targets in the inventory (a monitor saves one scan per cycle). `history prune`: the newest N scans of every target set |
@@ -170,7 +170,7 @@ These apply to `scan` and `monitor`.
 | `--early-stop` | off | `scan`, `monitor`: stop probing a host's remaining ports once its device class is certain: two of the class's signature ports open (or one plus a MAC vendor match), the device classifier agrees and the class's priority ports were probed (printers 9100/631/515, controllers 502/102/44818, Windows 445/135/3389, see `data/port_classes.json`). It trades completeness for speed: the host gets `ports_checked: false` and a note, so `diff` and `monitor` do not report its unprobed ports as closed. Ports are always probed likeliest first; that order never changes results |
 | `--no-report` | off | `scan` only: save the scan and print no report. For very large scans: above 65,536 addresses the hosts are written to the database in batches of 1,000 while the scan runs (memory stays flat), but a report of the scan needs every responding host in memory; read the scan afterwards with `export ID` |
 | `--stream` | off | `scan` only: print each result to stdout as one JSON line the moment the engine finds it (`host-up` when a host answers, `port-open` for each open TCP port, `host-done` for a finished responding host; schema `scan-event`, see [JSON output](json-output.md)). The first line appears when the first port answers, not when the scan ends. The report is then written only to `--output FILE`; stdout carries the events. The scan is still saved. Not with `--tui` |
-| `--sent-log` | off | Print the packets the run actually sent, by kind and detail, on stderr; `scan`, `trace`, `dcp` |
+| `--sent-log` | off | Print the packets the run actually sent, by kind and detail, on stderr (`auth-check`, `web` and `kerberos` print it with their report); `scan`, `trace`, `dcp`, `ot-read`, `wol`, `auth-check`, `web`, `kerberos` |
 | `--scope CIDR[,CIDR...]` | | Declared scope: CIDR blocks, addresses or ranges that may be scanned (see [Scope guard](#scope-guard)) |
 | `--scope-file FILE` | `scope.txt` in the config folder | Read the declared scope from a file instead |
 | `--yes-public` | off | Confirm that public addresses may be scanned |
@@ -216,7 +216,7 @@ It reads the newest 200 scans (finding ids only in the newest 20, because they n
 
 ## Dry run and sent log
 
-`--dry-run` (on `scan`, `monitor`, `trace`, `dcp` and `wol`) lists what the command would send and stops: no socket is opened, no capture driver is loaded, nothing is saved, and the exit status is 0. Hosts with the same plan are grouped (IPv4 and IPv6 hosts differ), so a /8 is described in a few lines. Each line is `kind  detail -> where [when]`:
+`--dry-run` (on `scan`, `monitor`, `trace`, `dcp`, `wol` and `ot-read`) lists what the command would send and stops: no socket is opened, no capture driver is loaded, nothing is saved, and the exit status is 0. Hosts with the same plan are grouped (IPv4 and IPv6 hosts differ), so a /8 is described in a few lines. The plan is filtered by the policy: a technique `--skip`, `--only` or the credential dial refuses is not listed either. Each line is `kind  detail -> where [when]`:
 
 ```text
 $ network-scope-cli scan 192.168.1.0/30 --ports 22,445,502 --deep --ot --fast --dry-run

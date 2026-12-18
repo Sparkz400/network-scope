@@ -72,10 +72,23 @@ pub(crate) fn connect_error(e: std::io::Error) -> String {
 /// that could not be connected to this time: the back-off treats them like any open port that
 /// stops answering.
 pub async fn identify(h: &mut Host, s: &Settings, gate: &Gate) -> Vec<u16> {
+    // OT identification includes UDP protocols (BACnet Who-Is, FINS over UDP) and raw DCP, none of
+    // which a SOCKS5 pivot can carry. Sending the TCP half directly while the run asked for a
+    // pivot would leak the scanner's own address, so the whole pass is declined instead.
+    if gate.route().is_some() {
+        h.identity.insert(
+            "ot.refused".into(),
+            "OT identification is not sent through a pivot: it includes UDP protocols SOCKS5 \
+             cannot carry; drop --route or scan OT without it"
+                .into(),
+        );
+        return vec![];
+    }
     // The permit for every OT request this pass sends. `OtRead` ranks with `Observe`, so the
     // default policy allows it; a stricter policy refuses here, once, instead of at each send.
-    let effective = s.policy.resolve();
-    let mut cx = crate::authority::Cx::new(gate, crate::authority::Lease::unbounded(&effective));
+    // The gate's lease carries the run's ceiling, budget and technique selection; minting from a
+    // fresh lease built from `settings` would step around the packet budget an attended run set.
+    let mut cx = crate::authority::Cx::new(gate, gate.lease().clone());
     let permit =
         match cx.authorize::<crate::authority::OtRead>(crate::policy::Technique::OtIdentify) {
             Ok(permit) => permit,
@@ -232,6 +245,23 @@ fn identify_timeout(port: u16, port_timeout: u32) -> Duration {
         Duration::from_millis(u64::from(port_timeout.clamp(500, 10000)) * 4)
     }
 }
+
+/// The permit a Modbus data read requires. Only the explicit `ot-read` command mints
+/// `OtContentRead`; the identification mints `OtIdentify` and never calls the data reader, so a
+/// permit for any other technique is refused here instead of sending bytes it was not minted for.
+fn require_content_read(
+    permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
+) -> Result<(), String> {
+    let technique = permit.technique();
+    if technique != crate::policy::Technique::OtContentRead {
+        return Err(format!(
+            "Refusing a Modbus data read: the permit authorises {}, not ot-content-read",
+            technique.id()
+        ));
+    }
+    Ok(())
+}
+
 /// A refused/reset UDP exchange (ICMP port unreachable; WSAECONNRESET on Windows) means nothing
 /// listens there: not an error.
 fn no_listener(e: &std::io::Error) -> bool {
@@ -336,8 +366,9 @@ pub async fn modbus_read(
     log: &Arc<SentLog>,
 ) -> Result<ModbusData, String> {
     // The permit is the authority for this send: it carries the technique, its class and the
-    // session sequence, so a caller cannot reach this function without having been authorized.
-    let _ = permit.technique();
+    // session sequence, so a caller cannot reach this function without having been authorized,
+    // and the technique has to be the one the explicit content read mints.
+    require_content_read(permit)?;
     let socket = OtStream::connect((ip, 502))
         .await
         .map_err(connect_error)?
@@ -351,6 +382,7 @@ pub async fn modbus_read_stream(
     request: ModbusRequest,
     permit: &crate::authority::Permit<'_, crate::authority::OtRead>,
 ) -> Result<ModbusData, String> {
+    require_content_read(permit)?;
     let mut socket = socket.into();
     socket
         .send(&request, permit)
@@ -913,6 +945,59 @@ mod tests {
             .unwrap();
         assert_eq!(data, ModbusData::Registers(vec![0x1234, 0x5678]));
         server.await.unwrap();
+    }
+
+    /// A content read is authorised by `OtContentRead` (what `ot-read` mints), never by the
+    /// identification's `OtIdentify`: the reader refuses the wrong permit before it sends.
+    #[test]
+    fn a_data_read_requires_the_content_read_technique() {
+        // `test_permit()` is the identification's permit (OtIdentify).
+        let wrong = test_permit();
+        let err = require_content_read(&wrong).unwrap_err();
+        assert!(
+            err.contains("ot-content-read") && err.contains("ot-identify"),
+            "{err}"
+        );
+        let gate = Gate::unlimited();
+        let effective = crate::policy::Policy::default().resolve();
+        let mut cx =
+            crate::authority::Cx::new(&gate, crate::authority::Lease::unbounded(&effective));
+        let right = cx
+            .authorize::<crate::authority::OtRead>(crate::policy::Technique::OtContentRead)
+            .unwrap();
+        assert!(require_content_read(&right).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_data_read_with_the_identification_permit_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut got = vec![];
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut got)).await;
+            counter.store(got.len(), SeqCst);
+        });
+        let request = ModbusRequest::read(1, ModbusFunction::ReadHoldingRegisters, 0, 1).unwrap();
+        let permit = test_permit();
+        let err = modbus_read_stream(TcpStream::connect(address).await.unwrap(), request, &permit)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ot-content-read"), "{err}");
+        server.await.unwrap();
+        assert_eq!(received.load(SeqCst), 0, "a request was put on the wire");
+        // The `modbus_read` entry point refuses before it even connects.
+        let log = Arc::new(SentLog::new());
+        let request = ModbusRequest::read(1, ModbusFunction::ReadCoils, 0, 8).unwrap();
+        let err = modbus_read("127.0.0.1".parse().unwrap(), request, &permit, &log)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ot-content-read"), "{err}");
+        assert!(log.snapshot().is_empty(), "{:?}", log.snapshot());
     }
     #[test]
     fn device_id_and_errors() {

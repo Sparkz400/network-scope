@@ -19,5 +19,8 @@ Two types, in `core/src/text.rs`:
 
 - Scripts and alert scripts receive device text through `clip`, which now escapes before truncating: a value cannot smuggle a line break, an ANSI sequence or a backtick into a script argument, a finding title or a note.
 - A **name may only be declared by an import**. A ratchet test scans the source for `IdKind::DeclaredName` and fails if it appears outside the import path and the type's own module, so the one laundering edge in the identity model — a device claiming a name the operator "declared" — cannot be reopened without a deliberate diff.
+- The **web plane** escapes every server-controlled value before it reaches a text report: response status/reason, headers, the body excerpt, crawl titles/links/forms and discovery findings. JSON output keeps the raw values, because there it is data rather than a terminal sink.
+- **WASM module output** is escaped and capped where it is parsed, so a module cannot inject a second line into the report; an invalid `ns.emit` call traps instead of being dropped silently.
+- The vault audit escapes the device-derived domain/realm identity it names, and `OperatorText` no longer implements `Deserialize`, so a JSON string cannot be promoted to operator text.
 
-The remaining sinks (report prose, CSV/HTML exports) are the next increment; the types exist so they can be migrated one at a time without a big-bang rewrite.
+The HTML, CSV and Markdown report sinks use their own escaping (`esc`, `csv_cell`, `md`) and are covered by the same injection corpus; the types exist so a new sink starts from the typed side rather than a bare `String`.

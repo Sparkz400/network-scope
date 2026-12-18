@@ -12,7 +12,7 @@ use crate::{
     ui::{
         Ctx,
         args::{number, policy_from_options},
-        output,
+        guard, output,
     },
 };
 
@@ -68,11 +68,29 @@ fn check(ctx: &mut Ctx) -> Result<(), String> {
     let effective = policy_from_options(&ctx.opts)?.resolve();
     // A pivot is a traversal, above the default ceiling. Typing `route check` is the operator
     // asking for this one traversal, so an explicit command carries its own consent (like `wol`);
-    // the strict preset is the exception, because "observe only" means exactly that (PLAN.md P3).
-    if let Err(denial) = effective.allows(Technique::SocksPivot)
-        && effective.preset == policy::PolicyPreset::Strict
-    {
+    // a deliberate `--skip`/`--only`, a `--no-credentials` dial or an explicit lower ceiling is
+    // still a refusal, because those are the operator narrowing the run on purpose.
+    if let Err(denial) = effective.allows_explicit(Technique::SocksPivot) {
         return Err(denial.explain(Technique::SocksPivot, effective.ceiling));
+    }
+    let policy = crate::ui::args::policy_from_options(&ctx.opts)?;
+    let ceiling_refuses = match policy.max_hazard {
+        Some(h) => h.rank() < Hazard::Traverse.rank(),
+        None => effective.preset == policy::PolicyPreset::Strict,
+    };
+    if ceiling_refuses {
+        return Err(format!(
+            "route check traverses a pivot ({}), above the {} ceiling; raise it with \
+             --max-hazard {} or use --policy standard",
+            Hazard::Traverse.id(),
+            effective.ceiling.id(),
+            Hazard::Traverse.id()
+        ));
+    }
+    // The scope guard runs before the first connection: a proxy is a target too.
+    let host = target.rsplit_once(':').map_or(target.as_str(), |(h, _)| h);
+    if !guard::enforce_hosts(ctx, &[host.to_string()])? {
+        return Ok(());
     }
     let timeout = std::time::Duration::from_millis(
         number(&ctx.opts, "timeout", 5_000u64)?.clamp(100, 120_000),
@@ -82,7 +100,10 @@ fn check(ctx: &mut Ctx) -> Result<(), String> {
         .build()
         .map_err(|e| format!("the runtime could not start: {e}"))?;
     let gate = crate::core::Gate::unlimited();
-    let mut cx = authority::Cx::new(&gate, authority::Lease::explicit(Technique::SocksPivot));
+    let mut cx = authority::Cx::new(
+        &gate,
+        authority::Lease::for_explicit(&effective, Technique::SocksPivot),
+    );
     let permit = cx
         .authorize::<authority::Traverse>(Technique::SocksPivot)
         .map_err(|d| d.explain())?;

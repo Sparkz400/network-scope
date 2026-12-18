@@ -76,9 +76,9 @@ What a successful round trip proves: the path accepts a write and serves it back
 
 ## What is not implemented
 
-**HTTP/2.** The client offers only `http/1.1` in ALPN and refuses a server that negotiates anything else rather than pretending. Most internal applications speak HTTP/1.1; the ones that do not are reported as such. HTTP/2 needs HPACK (including the Huffman code) and is its own increment.
-
-The spider, the discovery pass and the vulnerability oracles are the next increments on top of this client.
+Nothing in the request path is silent: a value that cannot be judged (a redirect outside the origin,
+a name that does not resolve for the scope check) is refused with a reason rather than sent. The
+vulnerability oracles beyond the discovery pass are the next increment.
 
 ## HTTP/2
 
@@ -92,7 +92,12 @@ Header compression is HPACK: the static table, a per-connection dynamic table wi
 and string primitives, and the Huffman code from RFC 7541 Appendix B. The decoder enforces what a
 hostile server might otherwise exploit — a table size update only at the start of a block and never
 above what we advertised, no index outside the tables, no EOS symbol inside a literal, valid
-padding.
+padding, and a decoded-header budget, because an indexed field can be one byte on the wire and
+kilobytes in memory.
+
+The exchange has the same deadline as HTTP/1.1 (a frame loop is not a place to wait forever), a
+frame cap, and it stops re-crediting the peer once the body is cut. `END_STREAM` on the response
+HEADERS ends the exchange, so a 204 or 304 does not wait for a DATA frame that will never arrive.
 
 What it deliberately does not do: multiplexing (one request per connection, which is what a scan
 does), server push, priorities, and stream-level flow control beyond the peer's initial window — a
