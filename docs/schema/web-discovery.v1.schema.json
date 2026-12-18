@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:web-discovery:v1",
+  "title": "Web discovery",
+  "description": "Output of web discover --format json: observations, each with what it proves and what it does not. A reflection is not an XSS; an absent header is absent from one response.",
+  "type": "object",
+  "required": [
+    "schema",
+    "start",
+    "pages",
+    "findings",
+    "probes",
+    "notes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/web-discovery/v1"
+    },
+    "start": {
+      "type": "string"
+    },
+    "pages": {
+      "type": "integer",
+      "description": "Pages the crawl read"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "url",
+          "kind",
+          "detail",
+          "proves",
+          "does_not_prove"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "header, reflection, open-redirect, directory-listing or methods"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "proves": {
+            "type": "string"
+          },
+          "does_not_prove": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "probes": {
+      "type": "integer",
+      "description": "Probe requests spent"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

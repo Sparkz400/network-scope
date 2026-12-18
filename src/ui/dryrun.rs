@@ -14,8 +14,10 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
-/// Commands that accept `--dry-run`: the ones that can send something.
-pub(super) const COMMANDS: [&str; 5] = ["scan", "monitor", "trace", "dcp", "wol"];
+/// Commands that accept `--dry-run` wholesale: the ones that can send something. `service
+/// install`, `history prune`, `vault close` and `web mutate` accept it for their own step; see
+/// `ui::dry_run_allowed`.
+pub(super) const COMMANDS: [&str; 6] = ["scan", "monitor", "trace", "dcp", "wol", "ot-read"];
 
 pub(super) fn requested(opts: &BTreeMap<String, String>) -> bool {
     opts.contains_key("dry-run")
@@ -64,7 +66,43 @@ pub(super) fn scan_plan(
     } else {
         None
     };
-    let groups = plan::scan(targets.iter(), ports, s, db.as_ref());
+    let mut groups = plan::scan(targets.iter(), ports, s, db.as_ref());
+    // A technique the policy refuses is not planned either: the dry run is the promise the scan
+    // then keeps, so a packet the permit mint would refuse must not appear here.
+    let effective = s.policy.resolve();
+    for group in &mut groups {
+        let mut refused: Vec<&'static str> = vec![];
+        group.plan.packets.retain(|p| {
+            // The port scan, the service-identification connection and the neighbour lookup are the
+            // transport that finds the open ports every selected detector needs; `--only tls`
+            // narrows the detectors, it does not mean "scan nothing".
+            let transport = matches!(
+                p.kind,
+                crate::sendlog::PacketKind::NeighborLookup
+                    | crate::sendlog::PacketKind::TcpConnect
+                    | crate::sendlog::PacketKind::TcpSyn
+            );
+            if transport {
+                return true;
+            }
+            let technique = crate::policy::Technique::of_packet(p.kind);
+            match effective.allows(technique) {
+                Ok(()) => true,
+                Err(_) => {
+                    refused.push(technique.id());
+                    false
+                }
+            }
+        });
+        refused.sort_unstable();
+        refused.dedup();
+        if !refused.is_empty() {
+            group.plan.notes.push(format!(
+                "{} is switched off by the policy and is not planned",
+                refused.join(", ")
+            ));
+        }
+    }
     let (verdict, verdict_json) = scope_verdict(opts, targets)?;
     let mut extras = (command == "monitor").then(|| {
         plan::monitor_extras(
@@ -90,12 +128,43 @@ pub(super) fn scan_plan(
             "safe_mode": s.safe,
             "hosts": targets.count(),
             "scope": verdict_json,
+            "route": s.route,
             "groups": groups,
             "per_cycle": extras,
         });
         return output(&crate::schema::object("dry-run", &doc)?, opts);
     }
     let mut text = plan::format_scan(&groups, s);
+    // Every refusal is named: the plan says what a technique the policy switched off would have
+    // done, so a quiet plan is never mistaken for "there is nothing to send".
+    let refused: Vec<&str> = effective
+        .explain()
+        .into_iter()
+        // The transport kinds run whatever the selection says, and a standalone technique is not
+        // part of a scan's plan by definition: listing them would be noise, not a refusal.
+        .filter(|(technique, _)| {
+            !matches!(
+                *technique,
+                crate::policy::Technique::TcpConnect
+                    | crate::policy::Technique::TcpSyn
+                    | crate::policy::Technique::ArpLookup
+            ) && !technique.standalone()
+        })
+        .filter_map(|(technique, verdict)| verdict.err().map(|_| technique.id()))
+        .collect();
+    if !refused.is_empty() {
+        text.push_str(&format!(
+            "\npolicy: not sent (refused by the current policy): {}",
+            refused.join(", ")
+        ));
+    }
+    if !s.route.is_empty() {
+        // Say it before a packet leaves: every TCP connection will go through this chain.
+        text.push_str(&format!(
+            "\nroute: every TCP connection goes through {}",
+            s.route
+        ));
+    }
     if let Some(extra) = extras {
         let when = if command == "monitor" {
             "per monitor cycle"

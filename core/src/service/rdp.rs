@@ -98,6 +98,7 @@ mod tests {
                 &db,
                 &Gate::unlimited(),
                 4,
+                &[],
             )
             .await
             .unwrap();

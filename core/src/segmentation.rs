@@ -305,6 +305,12 @@ impl ZoneModel {
             .map(|(name, _)| name)
     }
 
+    /// True when the model declares any traffic from `from` to `to`. The graph asks this; the
+    /// full port-and-protocol check stays in [`ZoneModel::check`].
+    pub fn conduit_declared(&self, from: &str, to: &str) -> bool {
+        !self.conduits(from, to).is_empty()
+    }
+
     fn conduits(&self, from: &str, to: &str) -> Vec<&Conduit> {
         self.conduits
             .iter()

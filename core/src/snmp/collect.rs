@@ -222,6 +222,7 @@ async fn walk(
     max_rows: usize,
     limits: &Limits,
     notes: &mut Vec<String>,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Vec<(Oid, Value)> {
     let mut rows: Vec<(Oid, Value)> = vec![];
     let mut cursor = base.clone();
@@ -237,7 +238,7 @@ async fn walk(
         let Response {
             error_status,
             varbinds,
-        } = match session.request(&request).await {
+        } = match session.request(&request, permit).await {
             Ok(r) => r,
             Err(e) => {
                 notes.push(format!("{base}: {e}"));
@@ -290,15 +291,31 @@ pub async fn collect(
     safe: bool,
     port_timeout_ms: u32,
     gate: &Gate,
+    policy: &crate::policy::Policy,
 ) -> Result<Collected, String> {
+    // One permit for every SNMP request this collection sends.
+    let effective = policy.resolve();
+    let mut cx = crate::authority::Cx::new(gate, crate::authority::Lease::unbounded(&effective));
+    let permit = cx
+        .authorize::<crate::authority::Observe>(crate::policy::Technique::Snmp)
+        .map_err(|denial| denial.explain())?;
+    let permit = &permit;
     let (budget, seconds, bulk) = if safe {
         (SAFE_MAX_REQUESTS, SAFE_MAX_SECONDS, BULK_SAFE)
     } else {
         (MAX_REQUESTS, MAX_SECONDS, BULK)
     };
     let wait = Duration::from_millis(u64::from(port_timeout_ms.clamp(300, 3000)));
-    let mut session =
-        Session::open(ip, config, gate, wait, Duration::from_secs(seconds), budget).await?;
+    let mut session = Session::open(
+        ip,
+        config,
+        gate,
+        wait,
+        Duration::from_secs(seconds),
+        budget,
+        permit,
+    )
+    .await?;
     let limits = Limits { bulk, safe };
     let mut out = Collected {
         version: session.level(),
@@ -315,11 +332,11 @@ pub async fn collect(
         .iter()
         .map(|n| group.child(&[*n, 0]))
         .collect();
-    let first = session.request(&SnmpRequest::get(&wanted)).await?;
+    let first = session.request(&SnmpRequest::get(&wanted), permit).await?;
     let system_rows = if first.error_status == 0 {
         first.varbinds
     } else {
-        walk(&mut session, &group, 8, &limits, &mut notes).await
+        walk(&mut session, &group, 8, &limits, &mut notes, permit).await
     };
     if system_rows.iter().all(|(_, v)| v.is_exception()) {
         return Err("the agent answered but has no system group".into());
@@ -344,6 +361,7 @@ pub async fn collect(
             MAX_NEIGHBORS,
             &limits,
             &mut notes,
+            permit,
         )
         .await;
         if !chassis.is_empty() {
@@ -360,14 +378,30 @@ pub async fn collect(
                 }
                 columns.insert(
                     name,
-                    walk(&mut session, &oid(name), MAX_NEIGHBORS, &limits, &mut notes).await,
+                    walk(
+                        &mut session,
+                        &oid(name),
+                        MAX_NEIGHBORS,
+                        &limits,
+                        &mut notes,
+                        permit,
+                    )
+                    .await,
                 );
             }
             let loc_base = oid(mib::LLDP_LOC_PORT_DESC);
             let loc = if session.exhausted() {
                 vec![]
             } else {
-                walk(&mut session, &loc_base, MAX_INTERFACES, &limits, &mut notes).await
+                walk(
+                    &mut session,
+                    &loc_base,
+                    MAX_INTERFACES,
+                    &limits,
+                    &mut notes,
+                    permit,
+                )
+                .await
             };
             let loc = by_index(&loc, &loc_base);
             let chassis_base = oid(mib::LLDP_REM_CHASSIS_ID);
@@ -427,13 +461,22 @@ pub async fn collect(
             MAX_INTERFACES,
             &limits,
             &mut notes,
+            permit,
         )
         .await;
         let (mac_base, status_base) = (oid(mib::IF_PHYS_ADDRESS), oid(mib::IF_OPER_STATUS));
         let macs = if session.exhausted() {
             vec![]
         } else {
-            walk(&mut session, &mac_base, MAX_INTERFACES, &limits, &mut notes).await
+            walk(
+                &mut session,
+                &mac_base,
+                MAX_INTERFACES,
+                &limits,
+                &mut notes,
+                permit,
+            )
+            .await
         };
         let status = if session.exhausted() {
             vec![]
@@ -444,6 +487,7 @@ pub async fn collect(
                 MAX_INTERFACES,
                 &limits,
                 &mut notes,
+                permit,
             )
             .await
         };
@@ -476,12 +520,21 @@ pub async fn collect(
             MAX_ADDRESSES,
             &limits,
             &mut notes,
+            permit,
         )
         .await;
         let masks = if indexes.is_empty() || session.exhausted() {
             vec![]
         } else {
-            walk(&mut session, &mask_base, MAX_ADDRESSES, &limits, &mut notes).await
+            walk(
+                &mut session,
+                &mask_base,
+                MAX_ADDRESSES,
+                &limits,
+                &mut notes,
+                permit,
+            )
+            .await
         };
         for (o, v) in &indexes {
             let (Some(&[a, b, c, d]), Some(index)) = (o.suffix(&index_base), v.as_int()) else {
@@ -513,7 +566,15 @@ pub async fn collect(
     // first: the short port names, then the addresses of the IPv6-capable table.
     if !session.exhausted() && !out.interfaces.is_empty() {
         let base = oid(mib::IF_NAME);
-        let names = walk(&mut session, &base, MAX_INTERFACES, &limits, &mut notes).await;
+        let names = walk(
+            &mut session,
+            &base,
+            MAX_INTERFACES,
+            &limits,
+            &mut notes,
+            permit,
+        )
+        .await;
         let names = by_index(&names, &base);
         for i in &mut out.interfaces {
             if let Some(v) = names.get(&i.index) {
@@ -523,7 +584,15 @@ pub async fn collect(
     }
     if !session.exhausted() {
         let base = oid(mib::IP_ADDRESS_IF_INDEX);
-        let rows = walk(&mut session, &base, MAX_ADDRESSES, &limits, &mut notes).await;
+        let rows = walk(
+            &mut session,
+            &base,
+            MAX_ADDRESSES,
+            &limits,
+            &mut notes,
+            permit,
+        )
+        .await;
         for (o, v) in &rows {
             let (Some(ip), Some(index)) = (o.suffix(&base).and_then(inet_address), v.as_int())
             else {
@@ -552,7 +621,7 @@ pub async fn collect(
         } else {
             MAX_SOFTWARE
         };
-        for (_, v) in walk(&mut session, &base, max, &limits, &mut notes).await {
+        for (_, v) in walk(&mut session, &base, max, &limits, &mut notes, permit).await {
             if let Some(name) = v.as_octets().map(clean)
                 && !name.is_empty()
                 && !out.software.contains(&name)

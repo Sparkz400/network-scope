@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:web-crawl:v1",
+  "title": "Web crawl",
+  "description": "Output of web crawl --format json: same-origin pages, distinct links, forms with their fields, and the limits that stopped the crawl. Links to other origins are recorded, never followed.",
+  "type": "object",
+  "required": [
+    "schema",
+    "start",
+    "pages",
+    "links",
+    "forms",
+    "errors",
+    "disallowed",
+    "stopped"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/web-crawl/v1"
+    },
+    "start": {
+      "type": "string",
+      "description": "The URL the crawl started at"
+    },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "url",
+          "status",
+          "title",
+          "depth",
+          "bytes",
+          "elapsed_ms",
+          "links",
+          "forms"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "elapsed_ms": {
+            "type": "integer"
+          },
+          "links": {
+            "type": "integer"
+          },
+          "forms": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Every distinct URL seen, followed or not"
+    },
+    "forms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "action",
+          "method",
+          "fields"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "kind"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "description": "input type, textarea or select"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "description": "Pairs of URL and reason"
+    },
+    "disallowed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Paths skipped because robots.txt disallowed them"
+    },
+    "stopped": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why the crawl stopped early, when it did"
+    }
+  }
+}

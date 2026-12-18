@@ -95,6 +95,7 @@ impl<'a> Session<'a> {
         wait: Duration,
         total: Duration,
         budget: usize,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
     ) -> Result<Session<'a>, String> {
         let socket = SnmpSocket::connect(SocketAddr::new(ip, config.port))
             .await
@@ -111,7 +112,7 @@ impl<'a> Session<'a> {
             v3: None,
         };
         if let Credentials::V3(user) = &config.credentials {
-            s.discover(user).await?;
+            s.discover(user, permit).await?;
         }
         Ok(s)
     }
@@ -149,22 +150,30 @@ impl<'a> Session<'a> {
         self.next_id
     }
 
-    async fn discover(&mut self, user: &UsmUser) -> Result<(), String> {
+    async fn discover(
+        &mut self,
+        user: &UsmUser,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> Result<(), String> {
         let msg_id = self.id();
         let request_id = self.id();
         let datagram = wire::encode_v3_discovery(msg_id, request_id);
         let reply = self
-            .exchange_raw(&datagram, |bytes| {
-                wire::parse_v3(
-                    bytes,
-                    &V3Expect {
-                        auth: None,
-                        privacy: None,
-                    },
-                )
-                .ok()
-                .filter(|r| r.pdu.report || r.pdu.request_id == i64::from(request_id))
-            })
+            .exchange_raw(
+                &datagram,
+                |bytes| {
+                    wire::parse_v3(
+                        bytes,
+                        &V3Expect {
+                            auth: None,
+                            privacy: None,
+                        },
+                    )
+                    .ok()
+                    .filter(|r| r.pdu.report || r.pdu.request_id == i64::from(request_id))
+                },
+                permit,
+            )
             .await?;
         if reply.usm.engine_id.is_empty() {
             return Err("the agent did not report an SNMPv3 engine ID".into());
@@ -199,6 +208,7 @@ impl<'a> Session<'a> {
         &mut self,
         datagram: &super::Datagram,
         accept: impl Fn(&[u8]) -> Option<T>,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
     ) -> Result<T, String> {
         for _ in 0..2 {
             if self.exhausted() {
@@ -210,7 +220,7 @@ impl<'a> Session<'a> {
                 .wait_for(PacketKind::SnmpRequest, datagram.label())
                 .await;
             self.socket
-                .send(datagram)
+                .send(datagram, permit)
                 .await
                 .map_err(|e| e.to_string())?;
             let attempt_end = Instant::now() + self.wait;
@@ -246,7 +256,11 @@ impl<'a> Session<'a> {
 
     /// One request/response exchange. `Err` is a transport or security failure; an SNMP error
     /// status is in the [`Response`].
-    pub async fn request(&mut self, request: &SnmpRequest) -> Result<Response, String> {
+    pub async fn request(
+        &mut self,
+        request: &SnmpRequest,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
+    ) -> Result<Response, String> {
         let request_id = self.id();
         match self.credentials {
             Credentials::Community { version, community } => {
@@ -254,18 +268,22 @@ impl<'a> Session<'a> {
                     .ok_or("SNMPv1 has no GetBulk request")?;
                 let version = *version;
                 let pdu = self
-                    .exchange_raw(&datagram, |bytes| {
-                        wire::parse_community(bytes, version)
-                            .ok()
-                            .filter(|p| p.request_id == i64::from(request_id))
-                    })
+                    .exchange_raw(
+                        &datagram,
+                        |bytes| {
+                            wire::parse_community(bytes, version)
+                                .ok()
+                                .filter(|p| p.request_id == i64::from(request_id))
+                        },
+                        permit,
+                    )
                     .await?;
                 Ok(Response {
                     error_status: pdu.error_status,
                     varbinds: pdu.varbinds,
                 })
             }
-            Credentials::V3(_) => self.request_v3(request, request_id, true).await,
+            Credentials::V3(_) => self.request_v3(request, request_id, true, permit).await,
         }
     }
 
@@ -274,6 +292,7 @@ impl<'a> Session<'a> {
         request: &SnmpRequest,
         request_id: i32,
         may_resync: bool,
+        permit: &crate::authority::Permit<'_, crate::authority::Observe>,
     ) -> Result<Response, String> {
         let msg_id = self.id();
         let (datagram, auth, privacy, engine_id) = {
@@ -303,18 +322,22 @@ impl<'a> Session<'a> {
             )
         };
         let reply: V3Reply = self
-            .exchange_raw(&datagram, |bytes| {
-                let expect = V3Expect {
-                    auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
-                    privacy: privacy.as_ref(),
-                };
-                match wire::parse_v3(bytes, &expect) {
-                    Ok(r) if r.usm.engine_id == engine_id || r.pdu.report => {
-                        (r.pdu.report || r.pdu.request_id == i64::from(request_id)).then_some(r)
+            .exchange_raw(
+                &datagram,
+                |bytes| {
+                    let expect = V3Expect {
+                        auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
+                        privacy: privacy.as_ref(),
+                    };
+                    match wire::parse_v3(bytes, &expect) {
+                        Ok(r) if r.usm.engine_id == engine_id || r.pdu.report => {
+                            (r.pdu.report || r.pdu.request_id == i64::from(request_id)).then_some(r)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            })
+                },
+                permit,
+            )
             .await?;
         if reply.pdu.report {
             // The agent's clock moved on (or its boots counter): adopt it once and retry.
@@ -325,7 +348,7 @@ impl<'a> Session<'a> {
                     st.synced = Instant::now();
                 }
                 let id = self.id();
-                return Box::pin(self.request_v3(request, id, false)).await;
+                return Box::pin(self.request_v3(request, id, false, permit)).await;
             }
             return Err(report_reason(&reply.pdu));
         }

@@ -5,10 +5,11 @@
 //!
 //! A new option is declared in [`FLAGS`] (no value) or [`VALUES`] (takes a value); a test checks
 //! that every option a command reads is declared here. Add it to `help.rs` as well.
-use crate::{risk, scan};
+use crate::{policy, risk, scan};
 use std::collections::BTreeMap;
 
-pub(super) const FLAGS: [&str; 39] = [
+pub(super) const FLAGS: &[&str] = &[
+    "capture-hashes",
     "quiet",
     "fail-on-findings",
     "arp-sweep",
@@ -45,11 +46,23 @@ pub(super) const FLAGS: [&str; 39] = [
     "randomize",
     "stream",
     "early-stop",
+    "spray",
+    "spray-all",
+    "allow-non-loopback",
+    "insecure",
+    "no-follow",
+    "no-robots",
+    "no-probes",
     "no-report",
     "incremental",
     "ipv6-discover",
+    "credentials",
+    "no-credentials",
+    "oob",
+    "no-oob",
+    "keep-plaintext",
 ];
-pub(super) const VALUES: [&str; 90] = [
+pub(super) const VALUES: &[&str] = &[
     "feeds",
     "top",
     "nvd",
@@ -85,6 +98,7 @@ pub(super) const VALUES: [&str; 90] = [
     "udp-ports",
     "max-hops",
     "probes",
+    "protocols",
     "script",
     "interval",
     "cycles",
@@ -133,6 +147,11 @@ pub(super) const VALUES: [&str; 90] = [
     "full-every",
     "keep",
     "older-than",
+    "days",
+    "base",
+    "payload",
+    "pack",
+    "verify-pack",
     "melsec-port",
     "dnp3-address",
     "dnp3-master",
@@ -140,6 +159,49 @@ pub(super) const VALUES: [&str; 90] = [
     "snmp-community-env",
     "snmp-version",
     "snmp-v3",
+    "policy",
+    "max-hazard",
+    "only",
+    "skip",
+    "cleanup",
+    "profile",
+    "read",
+    "start",
+    "count",
+    "sensor",
+    "family",
+    "verify-capture",
+    "suricata",
+    "tier",
+    "engagement",
+    "route",
+    "target",
+    "user",
+    "creds",
+    "password-env",
+    "lockout-threshold",
+    "lockout-window",
+    "protocol",
+    "bind",
+    "dns-port",
+    "token",
+    "max-hits",
+    "vault",
+    "kdc",
+    "realm",
+    "users",
+    "user-file",
+    "ldap",
+    "domain",
+    "port",
+    "to",
+    "max-body",
+    "pages",
+    "depth",
+    "max-probes",
+    "delay",
+    "attempts",
+    "passphrase-env",
 ];
 pub(super) fn options(args: &[String]) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
     let (flags, values) = (FLAGS, VALUES);
@@ -188,6 +250,19 @@ pub(super) fn scan_settings(opts: &BTreeMap<String, String>) -> Result<scan::Set
         return Ok(cli);
     };
     let mut s = crate::presets::Preset::parse(name)?.settings(&cli)?;
+    // The policy is not a preset's business: the dials on the command line decide, and the
+    // preset must not reset them to the default.
+    s.policy = cli.policy.clone();
+    // Nor are the fields a preset never sets: a pivot route and a protocol filter typed on the
+    // command line must survive `--preset`, or the run would silently go direct/wide while the
+    // policy had already been raised for the route.
+    s.route = cli.route.clone();
+    s.protocols = cli.protocols.clone();
+    // A timing profile is part of what the user asked for; `Preset::settings` builds from the
+    // typed options only, so re-apply the profile to the preset base.
+    if let Some(profile) = opts.get("profile") {
+        apply_profile(profile, &mut s, opts)?;
+    }
     // What the user typed beats the preset.
     let has = |k: &str| opts.contains_key(k);
     for (key, field) in [
@@ -216,6 +291,17 @@ pub(super) fn scan_settings(opts: &BTreeMap<String, String>) -> Result<scan::Set
     if has("fast") {
         s.safe = false;
     }
+    // The route is a traversal: a preset cannot make it direct, and the policy checks below have
+    // already been done on the typed value.
+    s.route = cli.route.clone();
+    s.protocols = cli.protocols.clone();
+    // The ceiling still wins over --fast: an observe-only run is a Safe Mode run.
+    let effective = s.policy.resolve();
+    if effective.forces_safe_mode() {
+        s.safe = true;
+    }
+    // A preset may have re-enabled a feature the policy refuses; the policy has the last word.
+    effective.apply_to(&mut s);
     if has("no-backoff") {
         s.backoff = false;
     }
@@ -276,6 +362,9 @@ pub(super) fn scan_settings(opts: &BTreeMap<String, String>) -> Result<scan::Set
             }
         }
     }
+    // The policy has the last word over the preset, the profile and the typed options, whichever
+    // of them switched a feature on.
+    s.policy.resolve().apply_to(&mut s);
     Ok(s)
 }
 fn settings_from_options(opts: &BTreeMap<String, String>) -> Result<scan::Settings, String> {
@@ -337,6 +426,25 @@ fn settings_from_options(opts: &BTreeMap<String, String>) -> Result<scan::Settin
         s.udp = true;
     }
     s.probe_file = opts.get("probes").cloned().unwrap_or_default();
+    // `--protocols`: only these service detectors run (empty: all).
+    s.protocols = opts
+        .get("protocols")
+        .map(|list| {
+            list.split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if let Some(unknown) = s.protocols.iter().find(|p| {
+        !p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    }) {
+        return Err(format!(
+            "--protocols: {unknown:?} is not a protocol name (letters, digits, - _ .)"
+        ));
+    }
     s.delay = 0;
     s.retries = number(opts, "retries", 1)?;
     if s.retries > 5 {
@@ -360,7 +468,240 @@ fn settings_from_options(opts: &BTreeMap<String, String>) -> Result<scan::Settin
     s.early_stop = opts.contains_key("early-stop");
     ot_opt_ins(opts, &mut s)?;
     s.partial_events = opts.contains_key("stream");
+    // The timing profile fills whatever the command line did not type, then the policy has the
+    // last word over both.
+    if let Some(name) = opts.get("profile") {
+        apply_profile(name, &mut s, opts)?;
+    }
+    s.policy = policy_from_options(opts)?;
+    // A pivot route is a traversal: turning one on raises the run's ceiling, because typing the
+    // route is the operator asking for it (P3). An explicit lower `--max-hazard` is a conflict and
+    // is refused rather than silently overridden; `strict` refuses the route outright.
+    s.route = opts.get("route").cloned().unwrap_or_default();
+    if !s.route.is_empty() {
+        crate::transport::Route::parse(&s.route)?;
+        match s.policy.max_hazard {
+            // An explicit ceiling below traverse cannot carry a route.
+            Some(h) if h.rank() < policy::Hazard::Traverse.rank() => {
+                return Err(format!(
+                    "--max-hazard {} is below traverse, which --route needs; raise it or drop the route",
+                    h.id()
+                ));
+            }
+            Some(_) => {}
+            // No explicit ceiling: strict is observe-only, so it refuses the traversal; every
+            // other preset is raised to traverse because typing the route is the consent.
+            None if s.policy.preset == policy::PolicyPreset::Strict => {
+                return Err(
+                    "The strict policy is observe-only, so it cannot traverse a pivot; use \
+                     --max-hazard traverse or --policy standard"
+                        .into(),
+                );
+            }
+            None => s.policy.max_hazard = Some(policy::Hazard::Traverse),
+        }
+    }
+    let effective = s.policy.resolve();
+    // An observe ceiling and Safe Mode mean the same thing, so asking for one asks for both.
+    // (P3: the dial never silently narrows the run beyond what its name promises.)
+    if effective.forces_safe_mode() {
+        s.safe = true;
+    }
+    // Credentials requested by name but forbidden by the dial are a contradiction, not a silent
+    // skip: say which flag changes the answer. Checked before `apply_to`, which would otherwise
+    // drop the setting and leave nothing to report.
+    if s.snmp.is_some() && !effective.credentials {
+        return Err(
+            "SNMP credentials were given but the policy forbids credentialed techniques; \
+                    add --credentials (or use --policy lab/yolo)"
+                .into(),
+        );
+    }
+    // A refused technique is really switched off, not just recorded.
+    effective.apply_to(&mut s);
     Ok(s)
+}
+/// `--profile fast|audit|sneaky|ctf|ot-safe`: a named timing and safety posture, applied after
+/// the explicit options so that anything typed on the command line wins over the profile. The
+/// policy ceiling still has the last word (see `policy`).
+#[allow(clippy::too_many_lines)]
+fn apply_profile(
+    name: &str,
+    s: &mut scan::Settings,
+    opts: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    // A field the user typed is never overridden by a profile.
+    let typed = |key: &str| opts.contains_key(key);
+    let fast = typed("fast");
+    match name {
+        "fast" => {
+            s.safe = false;
+        }
+        // A careful default audit: Safe Mode, a modest ceiling on the send rate, retries kept.
+        "audit" => {
+            if !fast {
+                s.safe = true;
+            }
+            if !typed("rate") {
+                s.max_rate = 100;
+            }
+        }
+        // As quiet as the engine can be: no retransmission, one probe per host at a time.
+        "sneaky" => {
+            s.safe = false;
+            if !typed("rate") {
+                s.max_rate = 10;
+            }
+            if !typed("retries") {
+                s.retries = 0;
+            }
+            if !typed("parallel") {
+                s.port_parallel = 1;
+            }
+            if !typed("adaptive-syn") {
+                s.syn_adaptive = false;
+            }
+            if !typed("jarm") {
+                s.jarm = false;
+            }
+            if !typed("favicon") {
+                s.favicon = false;
+            }
+        }
+        // Maximum work rate for a lab you own.
+        "ctf" => {
+            s.safe = false;
+            if !typed("rate") {
+                s.max_rate = 0;
+            }
+            if !typed("parallel") {
+                s.port_parallel = 1024;
+            }
+            if !typed("workers") {
+                s.workers = 2048;
+            }
+        }
+        // A plant network: Safe Mode plus nothing that transmits beyond a socket connect.
+        "ot-safe" => {
+            if !fast {
+                s.safe = true;
+            }
+            for (key, field) in [
+                ("syn", &mut s.syn),
+                ("adaptive-syn", &mut s.syn_adaptive),
+                ("arp-sweep", &mut s.arp_sweep),
+                ("trace", &mut s.trace),
+                ("jarm", &mut s.jarm),
+                ("favicon", &mut s.favicon),
+            ] {
+                if !typed(key) {
+                    *field = false;
+                }
+            }
+            s.ot = true;
+        }
+        other => {
+            return Err(format!(
+                "Unknown --profile {other}; use fast, audit, sneaky, ctf or ot-safe"
+            ));
+        }
+    }
+    Ok(())
+}
+/// `--policy`, `--max-hazard`, `--only`, `--skip`, `--credentials`/`--no-credentials`,
+/// `--oob`/`--no-oob` and `--cleanup` (PLAN.md W1). Every unknown value is an error that names
+/// the valid ones rather than being ignored.
+pub(super) fn policy_from_options(
+    opts: &BTreeMap<String, String>,
+) -> Result<policy::Policy, String> {
+    let mut p = policy::Policy::default();
+    if let Some(name) = opts.get("policy") {
+        p.preset = policy::PolicyPreset::parse(name)
+            .ok_or_else(|| format!("Unknown --policy {name}; use strict, standard, lab or yolo"))?;
+    }
+    if let Some(h) = opts.get("max-hazard") {
+        p.max_hazard = Some(policy::Hazard::parse(h).ok_or_else(|| {
+            format!("Unknown --max-hazard {h}; use observe, elicit, traverse, mutate or ot-read")
+        })?);
+    }
+    if let Some(list) = opts.get("only") {
+        p.only = techniques(list, "--only")?;
+    }
+    if let Some(list) = opts.get("skip") {
+        p.skip = techniques(list, "--skip")?;
+    }
+    p.credentials = toggle(opts, "credentials", "no-credentials")?;
+    p.oob = toggle(opts, "oob", "no-oob")?;
+    if let Some(c) = opts.get("cleanup") {
+        p.cleanup =
+            Some(policy::Cleanup::parse(c).ok_or_else(|| {
+                format!("Unknown --cleanup {c}; use always, on-failure or never")
+            })?);
+    }
+    Ok(p)
+}
+
+/// The gate a standalone command sends through: the run's policy lease and, when `--route` was
+/// typed, the parsed pivot.
+///
+/// Typing the route is the consent for the traversal (the same rule a scan follows), so the
+/// ceiling is raised to `traverse`. Without this the command's own gate would carry no route and
+/// silently connect directly, which is exactly what the operator asked it not to do.
+pub(super) fn gate_from_options(
+    opts: &BTreeMap<String, String>,
+) -> Result<crate::core::Gate, String> {
+    let mut policy = policy_from_options(opts)?;
+    let gate = crate::core::Gate::unlimited();
+    let Some(spec) = opts.get("route").filter(|s| !s.trim().is_empty()) else {
+        return Ok(gate.with_lease(crate::authority::Lease::unbounded(&policy.resolve())));
+    };
+    let route = crate::transport::Route::parse(spec)?;
+    match policy.max_hazard {
+        Some(h) if h.rank() < policy::Hazard::Traverse.rank() => {
+            return Err(format!(
+                "--max-hazard {} is below traverse, which --route needs; raise it or drop the route",
+                h.id()
+            ));
+        }
+        Some(_) => {}
+        None if policy.preset == policy::PolicyPreset::Strict => {
+            return Err(
+                "The strict policy is observe-only, so it cannot traverse a pivot; use \
+                 --max-hazard traverse or --policy standard"
+                    .into(),
+            );
+        }
+        None => policy.max_hazard = Some(policy::Hazard::Traverse),
+    }
+    let effective = policy.resolve();
+    Ok(gate
+        .with_route(std::sync::Arc::new(route))
+        .with_lease(crate::authority::Lease::unbounded(&effective)))
+}
+/// A comma list of technique ids (`--only`, `--skip`).
+fn techniques(list: &str, flag: &str) -> Result<Vec<policy::Technique>, String> {
+    let mut out = vec![];
+    for part in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let t = policy::Technique::parse(part).ok_or_else(|| {
+            format!("{flag}: unknown technique \"{part}\"; run `policy list` for the ids")
+        })?;
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} needs at least one technique id"));
+    }
+    Ok(out)
+}
+/// A pair of opposite flags (`--oob`/`--no-oob`): set, unset, or leave the preset's default.
+fn toggle(opts: &BTreeMap<String, String>, on: &str, off: &str) -> Result<Option<bool>, String> {
+    match (opts.contains_key(on), opts.contains_key(off)) {
+        (true, true) => Err(format!("--{on} and --{off} contradict each other")),
+        (true, false) => Ok(Some(true)),
+        (false, true) => Ok(Some(false)),
+        (false, false) => Ok(None),
+    }
 }
 /// `--melsec-port`, `--dnp3-address` and `--dnp3-master`: the two OT requests that have no safe
 /// default and so need an address the user gives. They are read-only identification like the rest
@@ -566,7 +907,7 @@ mod tests {
                 "--{k} is read but not declared"
             );
         }
-        for k in FLAGS {
+        for &k in FLAGS {
             assert!(!VALUES.contains(&k), "--{k} is both flag and value");
         }
     }
@@ -734,6 +1075,122 @@ mod tests {
     }
 
     #[test]
+    fn timing_profiles_set_the_posture_and_explicit_options_win() {
+        let parse = |list: &[&str]| scan_settings(&options(&args(list)).unwrap().1);
+        let fast = parse(&["--profile", "fast"]).unwrap();
+        assert!(!fast.safe);
+        let audit = parse(&["--profile", "audit"]).unwrap();
+        assert!(audit.safe && audit.max_rate == 100);
+        let sneaky = parse(&["--profile", "sneaky"]).unwrap();
+        assert!(
+            !sneaky.safe
+                && sneaky.max_rate == 10
+                && sneaky.retries == 0
+                && sneaky.port_parallel == 1
+        );
+        let ctf = parse(&["--profile", "ctf"]).unwrap();
+        assert!(!ctf.safe && ctf.port_parallel == 1024 && ctf.workers == 2048);
+        let ot = parse(&["--profile", "ot-safe"]).unwrap();
+        assert!(ot.safe && ot.ot && !ot.syn && !ot.trace);
+        // An option typed on the command line beats the profile.
+        let explicit = parse(&["--profile", "sneaky", "--parallel", "8", "--rate", "50"]).unwrap();
+        assert_eq!((explicit.port_parallel, explicit.max_rate), (8, 50));
+        // The policy ceiling beats the profile.
+        let strict = parse(&["--profile", "fast", "--policy", "strict"]).unwrap();
+        assert!(strict.safe, "an observe ceiling still forces Safe Mode");
+        assert!(parse(&["--profile", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn policy_options_resolve_into_the_scan_settings() {
+        let parse = |list: &[&str]| scan_settings(&options(&args(list)).unwrap().1);
+        let (_, opts) = options(&args(&[])).unwrap();
+        let s = scan_settings(&opts).unwrap();
+        assert_eq!(s.policy, policy::Policy::default());
+        assert!(s.safe, "the default policy does not lift Safe Mode");
+
+        let (_, opts) = options(&args(&["--policy", "strict"])).unwrap();
+        let s = scan_settings(&opts).unwrap();
+        assert_eq!(s.policy.preset, policy::PolicyPreset::Strict);
+        assert!(s.safe, "strict forces Safe Mode");
+        // Strict plus --fast: the ceiling still wins.
+        let (_, opts) = options(&args(&["--policy", "strict", "--fast"])).unwrap();
+        assert!(scan_settings(&opts).unwrap().safe);
+
+        let (_, opts) = options(&args(&[
+            "--policy",
+            "lab",
+            "--max-hazard",
+            "observe",
+            "--only",
+            "tcp-connect,http",
+            "--skip",
+            "http",
+            "--no-oob",
+            "--cleanup",
+            "never",
+        ]))
+        .unwrap();
+        let s = scan_settings(&opts).unwrap();
+        let e = s.policy.resolve();
+        assert_eq!(s.policy.preset, policy::PolicyPreset::Lab);
+        assert_eq!(e.ceiling, policy::Hazard::Observe);
+        assert_eq!(e.only.len(), 2);
+        assert_eq!(e.skip.len(), 1);
+        assert!(!e.oob);
+        assert_eq!(e.cleanup, policy::Cleanup::Never);
+        assert_eq!(
+            e.allows(policy::Technique::Http),
+            Err(policy::Denial::Skipped)
+        );
+        assert!(
+            e.allows(policy::Technique::TcpConnect).is_ok(),
+            "tcp-connect is observe, so an observe ceiling must not refuse it"
+        );
+
+        // Unknown values are errors that name the valid ones.
+        for (list, text) in [
+            (vec!["--policy", "turbo"], "strict, standard, lab or yolo"),
+            (vec!["--max-hazard", "nope"], "observe, elicit"),
+            (vec!["--only", "nope"], "unknown technique"),
+            (
+                vec!["--cleanup", "sometimes"],
+                "always, on-failure or never",
+            ),
+        ] {
+            let e = parse(&list).unwrap_err();
+            assert!(e.contains(text), "{list:?}: {e}");
+        }
+        // Contradictory pairs are refused rather than resolved silently.
+        assert!(parse(&["--credentials", "--no-credentials"]).is_err());
+        assert!(parse(&["--oob", "--no-oob"]).is_err());
+        // An empty selection is not a selection.
+        assert!(parse(&["--only", " , "]).is_err());
+
+        // A refused technique is switched off, not just recorded: --skip syn stops the SYN
+        // engine even when --syn and --preset full asked for it.
+        let (_, opts) = options(&args(&[
+            "--preset",
+            "full",
+            "--syn",
+            "--fast",
+            "--skip",
+            "tcp-syn,udp-probe",
+        ]))
+        .unwrap();
+        let s = scan_settings(&opts).unwrap();
+        assert!(
+            !s.syn && !s.syn_adaptive && !s.udp,
+            "skip did not switch them off"
+        );
+        // --only tcp-connect leaves no identification protocol enabled, so the detector is off.
+        let (_, opts) = options(&args(&["--deep", "--only", "tcp-connect"])).unwrap();
+        let s = scan_settings(&opts).unwrap();
+        assert!(!s.services && !s.udp && !s.os_detect);
+        assert!(!s.syn, "the SYN engine is an optional technique");
+    }
+
+    #[test]
     fn new_scan_options_parse() {
         let (_, opts) = options(&args(&[
             "--arp-sweep",
@@ -832,5 +1289,59 @@ mod tests {
                 .unwrap_err()
                 .contains("Severity must be")
         );
+    }
+
+    #[test]
+    fn a_preset_keeps_the_route_the_protocol_filter_and_the_profile() {
+        let o = |list: &[&str]| options(&args(list)).unwrap().1;
+        let s = scan_settings(&o(&[
+            "--preset",
+            "quick",
+            "--protocols",
+            "http",
+            "--route",
+            "socks5://10.0.0.5:1080",
+            "--profile",
+            "sneaky",
+        ]))
+        .unwrap();
+        // A preset does not set these, so the typed values must survive it.
+        assert_eq!(s.route, "socks5://10.0.0.5:1080");
+        assert_eq!(s.protocols, ["http"]);
+        // The profile is part of what was asked for and is re-applied to the preset's base.
+        assert!(!s.safe, "sneaky lifts Safe Mode on top of the preset");
+        assert_eq!(s.port_parallel, 1);
+        // The route raises the ceiling to traverse, exactly as it does without a preset.
+        assert_eq!(
+            s.policy.resolve().ceiling,
+            policy::Hazard::Traverse,
+            "the route is a traversal even under a preset"
+        );
+        // A route that said observe-only is still refused before anything is sent.
+        assert!(
+            scan_settings(&o(&[
+                "--preset",
+                "quick",
+                "--route",
+                "socks5://10.0.0.5:1080",
+                "--max-hazard",
+                "observe",
+            ]))
+            .unwrap_err()
+            .contains("traverse")
+        );
+    }
+
+    #[test]
+    fn snmp_credentials_need_the_credential_dial() {
+        let o = |list: &[&str]| options(&args(list)).unwrap().1;
+        // Asking for SNMP under a preset that forbids credentials is a contradiction, not a
+        // silent skip: the error names the flag that changes the answer.
+        let e =
+            scan_settings(&o(&["--snmp-community", "public", "--policy", "strict"])).unwrap_err();
+        assert!(e.contains("--credentials"), "{e}");
+        // The standard preset allows credentialed reads, so the same option is accepted there.
+        let s = scan_settings(&o(&["--snmp-community", "public"])).unwrap();
+        assert!(s.snmp.is_some());
     }
 }

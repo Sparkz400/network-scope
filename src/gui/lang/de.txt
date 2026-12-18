@@ -435,6 +435,7 @@ The address is not valid for this action. || Die Adresse ist für diese Aktion n
 The link is not valid: {} || Der Link ist nicht gültig: {}
 The program could not be started: {} || Das Programm konnte nicht gestartet werden: {}
 Wake-on-LAN || Wake-on-LAN
+authenticated bind || authentifizierte Anmeldung
 Send one magic packet for {} ({}) as a UDP broadcast? || Ein Magic Packet für {} ({}) als UDP-Broadcast senden?
 Nothing else is sent. It only wakes a device that is set up for Wake-on-LAN, and it answers nothing back. || Es wird nichts weiter gesendet. Es weckt nur ein Gerät, das für Wake-on-LAN eingerichtet ist, und liefert keine Antwort.
 Send to || Senden an

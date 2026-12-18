@@ -2383,6 +2383,7 @@ fn packet_name(kind: crate::sendlog::PacketKind) -> &'static str {
         K::SnmpRequest => tr!("SNMP reads"),
         K::DnsLookup => tr!("DNS lookups"),
         K::WakeOnLan => tr!("Wake-on-LAN"),
+        K::AuthBind => tr!("authenticated bind"),
     }
 }
 /// `safe_badge`, recomputed only when the settings, the target families, the preset or the

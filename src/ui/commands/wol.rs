@@ -34,7 +34,18 @@ pub(super) fn run(ctx: &mut Ctx) -> Result<(), String> {
     }
     let log = Arc::new(SentLog::new());
     let gate = Gate::new(1000).with_log(log.clone());
-    wol::send(mac, destination, &gate)?;
+    // Waking a machine is a durable state change, so it needs a permit of the Mutate class
+    // (PLAN.md W2). Naming the command is the consent: the lease is raised to the technique's own
+    // class for this one send.
+    let effective = crate::ui::args::policy_from_options(&ctx.opts)?.resolve();
+    let mut cx = crate::authority::Cx::new(
+        &gate,
+        crate::authority::Lease::for_explicit(&effective, crate::policy::Technique::Wol),
+    );
+    let permit = cx
+        .authorize::<crate::authority::Mutate>(crate::policy::Technique::Wol)
+        .map_err(|d| d.explain())?;
+    wol::send(mac, destination, &permit, &gate)?;
     progress(
         &ctx.opts,
         format_args!(

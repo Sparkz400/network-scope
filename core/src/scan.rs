@@ -70,6 +70,11 @@ pub struct Settings {
     pub trace_hops: u8,
     /// Extra service probe file (see data/probes.json for the format).
     pub probe_file: String,
+    /// `--protocols LIST`: run the service detectors for these protocols only (an empty list runs
+    /// all of them). A protocol name that matches no detector is not an error: the probe file is
+    /// extensible, so the filter is matched against whatever is configured.
+    #[serde(default)]
+    pub protocols: Vec<String>,
     /// Rhai script file or directory run against every scanned host.
     pub scripts: String,
     /// Active ARP sweep through the capture interface (needs Npcap/libpcap and the
@@ -133,10 +138,21 @@ pub struct Settings {
     /// IPv6 discovery of the local link (`--ipv6-discover`): one ICMPv6 echo to `ff02::1` per
     /// interface, the OS neighbour cache, joined to hosts by MAC (see `ipv6`).
     pub ipv6_discover: bool,
+    /// What this run is allowed to do (`--policy`, `--max-hazard`, `--only`, `--skip`); see
+    /// `policy`. The default is today's behaviour, so an older snapshot without the key reads
+    /// as `standard`.
+    pub policy: crate::policy::Policy,
+    /// The pivot route every TCP connection traverses (`--route`); empty means direct. It is part
+    /// of the run's settings so a snapshot records how it was reached, and so the dry run can show
+    /// it before a single packet leaves.
+    #[serde(default)]
+    pub route: String,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            protocols: vec![],
+            route: String::new(),
             ports: "80,443,8080".into(),
             workers: 64,
             probes: 3,
@@ -190,6 +206,7 @@ impl Default for Settings {
             snmp_ref: None,
             snmp_unresolved: None,
             ipv6_discover: false,
+            policy: crate::policy::Policy::default(),
         }
     }
 }
@@ -1087,16 +1104,24 @@ mod tests {
     #[test]
     fn native_loopback_ping() {
         assert!(
-            crate::platform::echo("127.0.0.1".parse().unwrap(), 1000)
-                .rtt
-                .is_some()
+            crate::platform::echo(
+                "127.0.0.1".parse().unwrap(),
+                1000,
+                crate::authority::Allowed::for_test(crate::policy::Technique::IcmpEcho),
+            )
+            .rtt
+            .is_some()
         );
     }
 
     #[cfg(windows)]
     #[test]
     fn native_ipv6_loopback_ping() {
-        let echo = crate::platform::echo("::1".parse().unwrap(), 1000);
+        let echo = crate::platform::echo(
+            "::1".parse().unwrap(),
+            1000,
+            crate::authority::Allowed::for_test(crate::policy::Technique::IcmpEcho),
+        );
         assert!(echo.rtt.is_some(), "{echo:?}");
     }
 

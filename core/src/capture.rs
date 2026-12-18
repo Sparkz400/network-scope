@@ -295,7 +295,15 @@ impl Capture {
             }
         }
     }
-    pub fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+    /// Puts one frame on the wire. A [`Permit`](crate::authority::Permit) is required (PLAN.md W2):
+    /// the raw sink is the last place bytes leave the process without a socket, so it takes a
+    /// capability of class `Observe` (the SYN engine, the ARP sweep, traceroute) or `OtRead` (a DCP
+    /// Identify frame) and nothing else.
+    pub fn send(
+        &mut self,
+        packet: &[u8],
+        _permit: &impl crate::authority::RawClass,
+    ) -> Result<(), String> {
         unsafe {
             if (self.api.send)(self.handle, packet.as_ptr(), packet.len() as c_int) == 0 {
                 Ok(())

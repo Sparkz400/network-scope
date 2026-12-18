@@ -11,6 +11,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     io::{BufRead, IsTerminal, Write},
+    net::{IpAddr, ToSocketAddrs},
     path::PathBuf,
 };
 
@@ -76,6 +77,52 @@ pub(super) fn enforce<'a>(
     let mut prompt = tty_prompt();
     let confirm = prompt.as_mut().map(|p| p as &mut dyn FnMut(&str) -> bool);
     match check(&ctx.opts, addresses, confirm)? {
+        Ok(_) => Ok(true),
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            ctx.status = ExitCode::Refused;
+            Ok(false)
+        }
+    }
+}
+
+/// The scope check for a host that may be a name rather than an address.
+///
+/// The scope rules are about addresses, so a name is resolved first; the resolution goes to the
+/// same resolver the connection would use. A name that does not resolve cannot be shown to be in
+/// scope, and "I could not tell" must not read as "in scope": it is refused unless the operator
+/// consented with `--yes-public` or `--allow-out-of-scope`.
+pub(super) fn enforce_hosts<S: AsRef<str>>(ctx: &mut Ctx, hosts: &[S]) -> Result<bool, String> {
+    let mut addresses: Vec<IpAddr> = vec![];
+    let mut unresolved: Vec<&str> = vec![];
+    for host in hosts {
+        let host = host.as_ref();
+        let bare = host.trim_matches(['[', ']']);
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            addresses.push(ip);
+            continue;
+        }
+        match (bare, 0u16).to_socket_addrs() {
+            Ok(found) => addresses.extend(found.map(|addr| addr.ip())),
+            Err(_) => unresolved.push(host),
+        }
+    }
+    if !unresolved.is_empty() {
+        let c = consent(&ctx.opts);
+        if !c.public && !c.out_of_scope {
+            eprintln!(
+                "Scope guard: {} could not be resolved, so it cannot be checked against the \
+                 scope. Nothing was sent. Check the name, or pass --allow-out-of-scope to \
+                 proceed anyway.",
+                unresolved.join(", ")
+            );
+            ctx.status = ExitCode::Refused;
+            return Ok(false);
+        }
+    }
+    let mut prompt = tty_prompt();
+    let confirm = prompt.as_mut().map(|p| p as &mut dyn FnMut(&str) -> bool);
+    match check(&ctx.opts, &addresses[..], confirm)? {
         Ok(_) => Ok(true),
         Err(refusal) => {
             eprintln!("{refusal}");

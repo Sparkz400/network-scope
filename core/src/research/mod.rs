@@ -648,6 +648,60 @@ fn open_read_only(path: &Path) -> Result<Connection, String> {
     Ok(c)
 }
 
+/// One stored finding, as the `findings` table holds it (written when the scan was saved).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredFinding {
+    pub ip: String,
+    pub port: Option<u16>,
+    pub severity: String,
+    pub rule_id: String,
+    pub title: String,
+    pub evidence: String,
+}
+
+/// The findings a scan stored when it was saved, for [`crate::backtest`]: what the scan would have
+/// reported under the rules of that day.
+pub fn stored_findings(path: &Path, scan_id: i64) -> Result<Vec<StoredFinding>, String> {
+    let c = open_read_only(path)?;
+    let mut statement = c
+        .prepare(
+            "SELECT ip, port, severity, rule_id, title, evidence FROM findings WHERE scan_id = ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([scan_id], |row| {
+            Ok(StoredFinding {
+                ip: row.get(0)?,
+                port: row
+                    .get::<_, Option<i64>>(1)?
+                    .and_then(|p| u16::try_from(p).ok()),
+                severity: row.get(2)?,
+                rule_id: row.get(3)?,
+                title: row.get(4)?,
+                evidence: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// The stored scans whose timestamp is at or after `since`, newest last, at most `limit`.
+pub fn scans_since(path: &Path, since: i64, limit: usize) -> Result<Vec<(i64, i64)>, String> {
+    let c = open_read_only(path)?;
+    let mut statement = c
+        .prepare("SELECT id, timestamp FROM scans WHERE timestamp >= ?1 ORDER BY id LIMIT ?2")
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
 /// Runs one read-only statement (`SELECT`, `WITH ... SELECT` or `VALUES`) and returns at most
 /// `limit` rows. Several guards apply, any one of which stops a write: only those statement
 /// kinds are accepted, one statement only, SQLite must report it as read-only, the connection is

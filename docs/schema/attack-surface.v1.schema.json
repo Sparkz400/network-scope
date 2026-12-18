@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:network-scope:attack-surface:v1",
+  "title": "Attack surface",
+  "description": "Output of vault audit --format json: the ranked surface of one engagement, read from a stored scan. It sends nothing; each finding carries the hazard class of the next move so an audit never proposes a write without saying so.",
+  "type": "object",
+  "required": [
+    "schema",
+    "targets",
+    "hosts",
+    "services",
+    "findings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "network-scope/attack-surface/v1"
+    },
+    "targets": {
+      "type": "string"
+    },
+    "hosts": {
+      "type": "integer"
+    },
+    "services": {
+      "type": "integer"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "host",
+          "kind",
+          "service",
+          "ports",
+          "why",
+          "next",
+          "evidence",
+          "hazard",
+          "weight"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "tier0",
+              "ot",
+              "credential-harvest",
+              "remote-access",
+              "data-store",
+              "management",
+              "appliance"
+            ]
+          },
+          "service": {
+            "type": "string",
+            "description": "The service as the evidence names it"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "why": {
+            "type": "string",
+            "description": "Why this is worth something"
+          },
+          "next": {
+            "type": "string",
+            "description": "The next move, concretely"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hazard": {
+            "enum": [
+              "observe",
+              "elicit",
+              "traverse",
+              "mutate",
+              "ot-read"
+            ]
+          },
+          "weight": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  }
+}

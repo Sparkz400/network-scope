@@ -3,7 +3,7 @@
 //! HTTP request, response parsing and the `http.*` fields.
 use super::{Outcome, Service, read_some};
 use std::{net::IpAddr, time::Duration};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Http {
@@ -96,11 +96,14 @@ pub(super) async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     limit: Duration,
     log: &crate::sendlog::SentLog,
     note: &str,
+    permit: &crate::authority::Permit<'_, crate::authority::Observe>,
 ) -> Option<Http> {
     let request = http_request(ip, port);
     let peer = std::net::SocketAddr::new(ip, port);
     log.capture(peer, false, true, request.as_bytes(), note);
-    s.write_all(request.as_bytes()).await.ok()?;
+    crate::wire::write_all(s, request.as_bytes(), permit)
+        .await
+        .ok()?;
     let data = read_some(s, limit, 32 * 1024).await;
     log.capture(peer, false, false, &data, note);
     parse_http(&data)

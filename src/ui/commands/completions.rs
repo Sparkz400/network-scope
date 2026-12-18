@@ -12,7 +12,7 @@ use crate::ui::{
 };
 
 /// Options that take a file name (completed with file names).
-const FILE_VALUES: [&str; 20] = [
+const FILE_VALUES: [&str; 26] = [
     "output",
     "db",
     "pcap",
@@ -33,6 +33,12 @@ const FILE_VALUES: [&str; 20] = [
     "sboms",
     "vex",
     "on-alert",
+    "creds",
+    "user-file",
+    "vault",
+    "verify-capture",
+    "pack",
+    "verify-pack",
 ];
 /// Every value a `--format` of some command accepts (each command takes its own subset).
 const FORMATS: &str = "json csv html nmap md jsonl cyclonedx lines text ascii dot tsv compliance-iec62443 compliance-nis2 compliance-cis compliance-iec62443-csv compliance-nis2-csv compliance-cis-csv netbox netbox-devices snipeit splunk elastic servicenow";
@@ -170,12 +176,12 @@ compdef _network_scope network-scope network-scope.exe network-scope-cli network
                 format!("-n __network_scope_at_command -f -a '{commands}'"),
                 format!("-n '__fish_seen_subcommand_from completions' -f -a '{SHELLS}'"),
             ];
-            for flag in FLAGS {
+            for &flag in FLAGS {
                 // `--quiet` is also accepted before the command.
                 let when = if flag == "quiet" { "" } else { after };
                 lines.push(format!("{when}-l {flag}"));
             }
-            for value in VALUES {
+            for &value in VALUES {
                 lines.push(if value == "format" {
                     format!("{after}-l format -x -a '{FORMATS}'")
                 } else if FILE_VALUES.contains(&value) {
