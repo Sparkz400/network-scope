@@ -1270,7 +1270,8 @@ fn neighbor_unix(ip: IpAddr, allowed: crate::authority::Allowed) -> Option<Neigh
         // Absent: trigger resolution with one harmless datagram, wait once, look again.
         let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         if let Ok(socket) = std::net::UdpSocket::bind(bind) {
-            let _ = crate::wire::udp_send_to(&socket, &[0], (ip, 9), allowed);
+            let _ =
+                crate::wire::udp_send_to(&socket, &[0], std::net::SocketAddr::new(ip, 9), allowed);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
         if use_proc {
