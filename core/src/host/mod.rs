@@ -887,7 +887,8 @@ pub fn collect() -> Report {
     // Permission bits on those binaries and their directories: world- or group-writable is the
     // finding, and the collector records the reason so the analysis stays pure.
     if let Some(execs) = sources.unit_exec.clone() {
-        let writable: Vec<(String, String)> = vec![];
+        #[allow(unused_mut)]
+        let mut writable: Vec<(String, String)> = vec![];
         for (_, exec) in execs {
             let path = std::path::Path::new(&exec);
             for candidate in [Some(path), path.parent().filter(|p| p.exists())]
