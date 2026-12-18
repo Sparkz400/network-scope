@@ -192,7 +192,9 @@ pub async fn exchange_asreq(
         PacketKind::AuthBind,
         format!("Kerberos AS-REQ without pre-authentication as {principal}"),
     );
-    let nonce = random_u32();
+    let Some(nonce) = random_u32() else {
+        return Verdict::Inconclusive("the system random source is unavailable".to_string());
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -230,7 +232,12 @@ pub async fn exchange_asreq_capture(
         PacketKind::AuthBind,
         format!("Kerberos AS-REQ without pre-authentication as {principal}"),
     );
-    let nonce = random_u32();
+    let Some(nonce) = random_u32() else {
+        return (
+            Verdict::Inconclusive("the system random source is unavailable".to_string()),
+            None,
+        );
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -329,13 +336,11 @@ async fn tcp_exchange(
     Ok(answer)
 }
 
-fn random_u32() -> u32 {
+fn random_u32() -> Option<u32> {
     use ring::rand::SecureRandom;
     let mut bytes = [0u8; 4];
-    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-        return 0x4e53_0001;
-    }
-    u32::from_le_bytes(bytes)
+    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 // ---- DER (EXPLICIT TAGS, as RFC 4120 defines) ------------------------------------------------
